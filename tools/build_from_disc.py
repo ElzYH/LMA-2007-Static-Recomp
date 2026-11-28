@@ -29,6 +29,34 @@ def run(cmd, cwd=RS, env=None):
         sys.exit(f"failed: {' '.join(cmd)}")
 
 
+# rustup's message when it was installed with no default toolchain (issue #1)
+NO_DEFAULT = ("no default is configured", "no default toolchain", "rustup default stable")
+
+
+def probe(cmd, env=None):
+    """(exit code, stderr) of a quick command; (None, why) when it can't start."""
+    try:
+        r = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        return r.returncode, r.stderr
+    except OSError as e:
+        return None, str(e)
+
+
+def rust_toolchain():
+    """The toolchain to pin with RUSTUP_TOOLCHAIN, or None when cargo runs as it is. A rustup with no
+    default can't run cargo: install stable for this build (the player's default stays as it is)."""
+    code, err = probe(["cargo", "--version"])
+    if code == 0:
+        return None
+    if not any(m in err for m in NO_DEFAULT):
+        sys.exit(f"Rust is installed but cargo doesn't run:\n{err.strip()}")
+    print("rustup has no default toolchain: installing stable for this build", flush=True)
+    code, err = probe(["rustup", "toolchain", "install", "stable", "--profile", "minimal"])
+    if code != 0:
+        sys.exit(f"installing the Rust toolchain failed (try 'rustup default stable'):\n{err.strip()}")
+    return "stable"
+
+
 def config_path():
     home = os.path.expanduser("~")
     if sys.platform == "darwin":
@@ -72,6 +100,9 @@ def main():
         sys.exit(f"no default.xex in {game}: is this an LMA Manager 2007 (Xbox 360) disc?")
 
     env = dict(os.environ)
+    pinned = rust_toolchain()
+    if pinned:
+        env["RUSTUP_TOOLCHAIN"] = pinned
     if a.jobs:
         env["CARGO_BUILD_JOBS"] = str(a.jobs)
     run(["cargo", "build", "--release", "-p", "recomp"], env=env)

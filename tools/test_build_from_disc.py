@@ -12,6 +12,8 @@ import build_from_disc as bfd  # noqa: E402
 
 
 class Flow(unittest.TestCase):
+    real_toolchain = staticmethod(bfd.rust_toolchain)
+
     def setUp(self):
         self.t = tempfile.TemporaryDirectory()
         self.addCleanup(self.t.cleanup)
@@ -21,7 +23,8 @@ class Flow(unittest.TestCase):
         for p in (mock.patch.object(bfd, "run", lambda cmd, cwd=bfd.RS, env=None: self.runs.append((cmd, env))),
                   mock.patch.object(bfd.subprocess, "run", lambda cmd, cwd=None: self.git.append(cmd)),
                   mock.patch.object(bfd.shutil, "which", lambda name: "/bin/" + name),
-                  mock.patch.object(bfd, "config_path", lambda: self.cfg)):
+                  mock.patch.object(bfd, "config_path", lambda: self.cfg),
+                  mock.patch.object(bfd, "rust_toolchain", lambda: None)):
             p.start()
             self.addCleanup(p.stop)
 
@@ -82,6 +85,28 @@ class Flow(unittest.TestCase):
             self.main(self.folder())
         self.assertIn("rustup.rs", str(e.exception.code))
         self.assertEqual(self.runs, [])
+
+    def test_rustup_without_a_default_installs_and_pins_stable(self):
+        calls = []
+        replies = {"cargo": (1, "error: rustup could not choose a version of cargo to run, because one wasn't specified explicitly, and no default is configured."),
+                   "rustup": (0, "")}
+
+        def fake(cmd, env=None):
+            calls.append(cmd)
+            return replies[cmd[0]]
+        with mock.patch.object(bfd, "probe", fake), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(Flow.real_toolchain(), "stable")
+        self.assertEqual(calls[1], ["rustup", "toolchain", "install", "stable", "--profile", "minimal"])
+        with mock.patch.object(bfd, "probe", lambda cmd, env=None: (0, "")):
+            self.assertIsNone(Flow.real_toolchain())
+        with mock.patch.object(bfd, "probe", lambda cmd, env=None: (1, "error: linker `cc` not found")), self.assertRaises(SystemExit) as e:
+            Flow.real_toolchain()
+        self.assertIn("cargo doesn't run", str(e.exception.code))
+
+    def test_the_pinned_toolchain_reaches_every_step(self):
+        with mock.patch.object(bfd, "rust_toolchain", lambda: "stable"):
+            self.main(self.folder())
+        self.assertTrue(all(env["RUSTUP_TOOLCHAIN"] == "stable" for _, env in self.runs))
 
     def test_placeholders_hidden_from_git_in_a_clone_and_a_worktree(self):
         game = self.folder()

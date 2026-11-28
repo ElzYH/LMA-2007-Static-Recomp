@@ -191,9 +191,23 @@ fn no_default_toolchain(stderr: &[u8]) -> bool {
     s.contains("no default is configured") || s.contains("no default toolchain") || s.contains("rustup default stable")
 }
 
+/// Whether the rustc beside `cargo` targets the GNU toolchain (`host: ...-gnu`); true without one.
+fn active_is_gnu(cargo: &Path) -> bool {
+    let rustc = cargo.with_file_name(format!("rustc{EXE}"));
+    match Command::new(&rustc).arg("-vV").stderr(Stdio::null()).output() {
+        Ok(o) if o.status.success() => host_is_gnu(&o.stdout),
+        _ => true,
+    }
+}
+
+fn host_is_gnu(vv: &[u8]) -> bool {
+    String::from_utf8_lossy(vv).lines().find_map(|l| l.strip_prefix("host: ")).map_or(true, |h| !h.trim().ends_with("-msvc"))
+}
+
 /// Makes sure `cargo` runs. A rustup with no default toolchain (installed with "none", or the
 /// default removed) can't run cargo at all: then this installs the stable toolchain with that
 /// rustup and returns it, to be pinned for this app's builds only (the player's default stays).
+/// On Windows the same happens when the active toolchain is MSVC (the build links with GNU).
 fn usable_toolchain(tools: &Path, cargo: &Path) -> Result<Option<&'static str>, String> {
     let try_cargo = |t: Option<&str>| {
         let mut c = Command::new(cargo);
@@ -202,17 +216,29 @@ fn usable_toolchain(tools: &Path, cargo: &Path) -> Result<Option<&'static str>, 
         c.stdout(Stdio::null()).stderr(Stdio::piped()).output()
     };
     let out = try_cargo(None).map_err(|e| format!("cargo couldn't start: {e}"))?;
-    if out.status.success() {
+    // on Windows the build needs the GNU toolchain: an MSVC default without Visual Studio fails at
+    // the first link ("link.exe not found"), so a rustup that isn't on GNU gets it pinned too
+    if out.status.success() && !(cfg!(windows) && !active_is_gnu(cargo)) {
         return Ok(None);
     }
-    if !no_default_toolchain(&out.stderr) {
+    if !out.status.success() && !no_default_toolchain(&out.stderr) {
         return Err(format!("Rust is installed but cargo doesn't run:\n{}", tail(&out.stderr)));
     }
     let rustup = cargo.with_file_name(format!("rustup{EXE}"));
     let mut c = Command::new(if rustup.is_file() { rustup.as_os_str() } else { "rustup".as_ref() });
     c.args(["toolchain", "install", TOOLCHAIN, "--profile", "minimal"]);
     cargo_env(&mut c, tools, cargo, None);
-    let inst = c.stdout(Stdio::null()).stderr(Stdio::piped()).output().map_err(|e| format!("rustup couldn't start: {e}"))?;
+    let inst = c.stdout(Stdio::null()).stderr(Stdio::piped()).output();
+    // a working MSVC cargo with no rustup to switch it: build with it (Visual Studio may be there)
+    let working = out.status.success();
+    let inst = match inst {
+        Ok(i) => i,
+        Err(_) if working => return Ok(None),
+        Err(e) => return Err(format!("rustup couldn't start: {e}")),
+    };
+    if !inst.status.success() && working {
+        return Ok(None);
+    }
     if !inst.status.success() {
         return Err(format!("installing the Rust toolchain failed:\n{}", tail(&inst.stderr)));
     }
@@ -480,6 +506,13 @@ mod tests {
         let e = b"error: rustup could not choose a version of cargo to run, because one wasn't specified explicitly, and no default is configured.\nhelp: run 'rustup default stable' to download the latest stable release of Rust and set it as your default toolchain.";
         assert!(no_default_toolchain(e));
         assert!(!no_default_toolchain(b"error: linker `cc` not found"));
+    }
+
+    #[test]
+    fn an_msvc_rustc_is_not_gnu() {
+        assert!(!host_is_gnu(b"rustc 1.100.1\nhost: x86_64-pc-windows-msvc\n"));
+        assert!(host_is_gnu(b"rustc 1.100.1\nhost: x86_64-pc-windows-gnu\n"));
+        assert!(host_is_gnu(b"rustc 1.100.1\nhost: aarch64-apple-darwin\n"));
     }
 
     #[test]
