@@ -65,7 +65,8 @@ pub struct Machine {
     pub cur: usize,
     /// Virtual time in guest instructions (all threads).
     pub clock: u64,
-    /// Host time spent in (recompiled+interpreted code, HLE, GPU), and instructions interpreted.
+    /// Host time spent in (recompiled+interpreted code, HLE, GPU), kept only while `host_timing()`
+    /// is on; and instructions interpreted.
     pub timing: [std::time::Duration; 3],
     pub interp_steps: u64,
     /// Guest instructions each thread (by index) has run in this process (diagnostic, not saved).
@@ -239,6 +240,14 @@ pub enum Exit {
     Terminated(&'static str),
     Deadlock,
     Breakpoint(u32),
+}
+
+/// `LMA_HOST_TIME=1` (or the frame profiler, `LMA_FRAME_PROFILE`): `Machine::timing` splits the
+/// host time between code, kernel HLE and the GPU. Off by default: its clock reads were 1.3% of a
+/// headless career day (#145), for a line only lma-cli's summary prints.
+pub fn host_timing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LMA_HOST_TIME").is_ok_and(|v| !v.is_empty() && v != "0")) || crate::prof::ON.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Machine {
@@ -662,15 +671,18 @@ impl Machine {
                 return e;
             }
             // one clock read per phase boundary (~2,000 slices a frame in a match: the reads were
-            // ~2% of the game thread)
-            let mut t0 = std::time::Instant::now();
+            // ~2% of the game thread), and none unless `host_timing()` asks for the split
+            let timed = host_timing();
+            let mut t0 = timed.then(std::time::Instant::now);
             if self.threads[self.cur].state == State::Ready {
                 let _p = crate::prof::span(crate::prof::Cat::Slice);
                 let (t, c0) = (self.cur, self.clock);
                 let r = self.slice();
-                let t1 = std::time::Instant::now();
-                self.timing[0] += t1 - t0;
-                t0 = t1;
+                if let Some(t0) = t0.as_mut() {
+                    let t1 = std::time::Instant::now();
+                    self.timing[0] += t1 - *t0;
+                    *t0 = t1;
+                }
                 if self.thread_instr.len() <= t {
                     self.thread_instr.resize(t + 1, 0);
                 }
@@ -681,7 +693,9 @@ impl Machine {
             }
             self.service_gpu(false);
             self.service_audio();
-            self.timing[2] += t0.elapsed();
+            if let Some(t0) = t0 {
+                self.timing[2] += t0.elapsed();
+            }
             // pick the next runnable thread, round robin
             self.park();
             loop {
@@ -822,6 +836,100 @@ impl Machine {
         let i = (crate::hooks::WAGE - BLOCK_BASE) as usize >> 2;
         if let (true, Some(Some(game))) = (!self.wages.is_empty() && !self.hooks.contains_key(&crate::hooks::WAGE), self.blocks.get(i).copied()) {
             self.blocks[i] = Some(crate::hooks::wage_block_for(game, &self.wages));
+        }
+        // LMA_HLE_SETTEX / LMA_HLE_D3D=2 (#171 M2): SetTexture natively, the game's behind it
+        let i = (crate::hooks::D3D_SET_TEXTURE - BLOCK_BASE) as usize >> 2;
+        if let (true, Some(Some(game))) = (crate::hooks::set_texture_mode().is_some() && !self.hooks.contains_key(&crate::hooks::D3D_SET_TEXTURE), self.blocks.get(i).copied()) {
+            self.blocks[i] = Some(crate::hooks::set_texture_block_for(game));
+        }
+        // with SetTexture's switch: SetSamplerState MIN/MAGFILTER natively, the game's behind them
+        for addr in [crate::hooks::D3D_SET_MINFILTER, crate::hooks::D3D_SET_MAGFILTER] {
+            let i = (addr - BLOCK_BASE) as usize >> 2;
+            if let (true, Some(Some(game))) = (crate::hooks::set_texture_mode().is_some() && !self.hooks.contains_key(&addr), self.blocks.get(i).copied()) {
+                self.blocks[i] = Some(crate::hooks::filter_block_for(addr, game));
+            }
+        }
+        // LMA_HLE_D3D=2 (#171 M2): DrawIndexedVertices on the host, the game's draw behind it
+        let i = (crate::hooks::D3D_DRAW_INDEXED_VERTICES - BLOCK_BASE) as usize >> 2;
+        if let (true, Some(Some(game))) = (crate::hooks::native_draws_on() && !self.hooks.contains_key(&crate::hooks::D3D_DRAW_INDEXED_VERTICES), self.blocks.get(i).copied()) {
+            self.blocks[i] = Some(crate::hooks::draw_indexed_block_for(game));
+        }
+        // and BeginVertices (the menus' immediate-mode draws); LMA_HLE_BEGIN=0 keeps the game's
+        let i = (crate::hooks::D3D_BEGIN_VERTICES - BLOCK_BASE) as usize >> 2;
+        if let (true, Some(Some(game))) = (crate::hooks::native_draws_on() && std::env::var("LMA_HLE_BEGIN").as_deref() != Ok("0") && !self.hooks.contains_key(&crate::hooks::D3D_BEGIN_VERTICES), self.blocks.get(i).copied()) {
+            self.blocks[i] = Some(crate::hooks::begin_vertices_block_for(game));
+        }
+        // LMA_HLE_COMMIT=check (#171): the effect-state commit's float writes predicted and compared
+        let i = (crate::hle_commit::D3D_COMMIT - BLOCK_BASE) as usize >> 2;
+        if let (true, Some(Some(game))) = (crate::hle_commit::mode().is_some() && crate::hooks::native_draws_on(), self.blocks.get(i).copied()) {
+            self.blocks[i] = Some(crate::hle_commit::block_for(game));
+        }
+        let i = (crate::hle_commit::TECHNIQUE_SELECT - BLOCK_BASE) as usize >> 2;
+        if let (true, Some(Some(game))) = (crate::hle_commit::mode().is_some() && crate::hooks::native_draws_on(), self.blocks.get(i).copied()) {
+            self.blocks[i] = Some(crate::hle_commit::technique_block_for(game));
+        }
+        // the effect's set-parameter and the setter loop's thunk to it, natively (#171)
+        let i = (crate::hle_commit::MATRIX_MULTIPLY - BLOCK_BASE) as usize >> 2;
+        if let (true, Some(Some(f))) = (crate::hle_commit::mode().is_some() && crate::hooks::native_draws_on() && !self.hooks.contains_key(&crate::hle_commit::MATRIX_MULTIPLY), self.blocks.get(i).copied()) {
+            let _ = crate::hle_commit::MATRIX_MULTIPLY_GAME.set(f);
+            self.blocks[i] = Some(crate::hle_commit::matrix_multiply_block);
+        }
+        let i = (crate::hle_commit::SET_MATRIX_ARRAY - BLOCK_BASE) as usize >> 2;
+        if let (true, Some(Some(f))) = (crate::hle_commit::mode().is_some() && crate::hooks::native_draws_on() && !self.hooks.contains_key(&crate::hle_commit::SET_MATRIX_ARRAY), self.blocks.get(i).copied()) {
+            self.blocks[i] = Some(crate::hle_commit::matrix_array_block_for(f));
+        }
+        // the mesh builder's tangent frames (#171); LMA_HLE_MESH=0 keeps the game's
+        let i = (crate::hle_mesh::TANGENTS - BLOCK_BASE) as usize >> 2;
+        let mesh_on = std::env::var("LMA_HLE_MESH").as_deref() != Ok("0");
+        if let (true, Some(Some(f))) = (mesh_on && crate::hle_commit::mode().is_some() && crate::hooks::native_draws_on() && !self.hooks.contains_key(&crate::hle_mesh::TANGENTS), self.blocks.get(i).copied()) {
+            let _ = crate::hle_mesh::TANGENTS_GAME.set(f);
+            self.blocks[i] = Some(crate::hle_mesh::tangents_block);
+        }
+        // the material's state-block apply (#171); LMA_HLE_MATERIAL=0 keeps the game's
+        let i = (crate::hle_material::MATERIAL_APPLY - BLOCK_BASE) as usize >> 2;
+        let material_on = std::env::var("LMA_HLE_MATERIAL").as_deref() != Ok("0");
+        if let (true, Some(Some(f))) = (material_on && crate::hle_commit::mode().is_some() && crate::hooks::native_draws_on() && !self.hooks.contains_key(&crate::hle_material::MATERIAL_APPLY), self.blocks.get(i).copied()) {
+            let _ = crate::hle_material::MATERIAL_GAME.set(f);
+            self.blocks[i] = Some(crate::hle_material::material_block);
+        }
+        // the frustum test and its vector transform (#171); LMA_HLE_CULL=0 keeps the game's
+        let cull_on = std::env::var("LMA_HLE_CULL").as_deref() != Ok("0");
+        for (k, addr, block) in [(0, crate::hle_cull::TRANSFORM, crate::hle_cull::transform_block as crate::rec::FuncFn), (1, crate::hle_cull::FRUSTUM_TEST, crate::hle_cull::frustum_block)] {
+            let i = (addr - BLOCK_BASE) as usize >> 2;
+            if let (true, Some(Some(f))) = (cull_on && crate::hle_commit::mode().is_some() && crate::hooks::native_draws_on() && !self.hooks.contains_key(&addr), self.blocks.get(i).copied()) {
+                let _ = crate::hle_cull::GAMES[k].set(f);
+                self.blocks[i] = Some(block);
+            }
+        }
+        // SetPixelShader / SetVertexShader (#171); LMA_HLE_SHADER=0 keeps the game's
+        let shader_on = std::env::var("LMA_HLE_SHADER").as_deref() != Ok("0");
+        for (k, addr, block) in [(0, crate::hle_shader::SET_PIXEL_SHADER, crate::hle_shader::pixel_block as crate::rec::FuncFn), (1, crate::hle_shader::SET_VERTEX_SHADER, crate::hle_shader::vertex_block)] {
+            let i = (addr - BLOCK_BASE) as usize >> 2;
+            if let (true, Some(Some(f))) = (shader_on && crate::hle_commit::mode().is_some() && crate::hooks::native_draws_on() && !self.hooks.contains_key(&addr), self.blocks.get(i).copied()) {
+                let _ = crate::hle_shader::GAMES[k].set(f);
+                self.blocks[i] = Some(block);
+            }
+        }
+        // the CRT's strncpy (#171); LMA_HLE_CRT=0 keeps the game's
+        {
+            let i = (crate::hle_crt::STRNCPY - BLOCK_BASE) as usize >> 2;
+            if let (true, Some(Some(f))) = (std::env::var("LMA_HLE_CRT").as_deref() != Ok("0") && crate::hle_commit::mode().is_some() && !self.hooks.contains_key(&crate::hle_crt::STRNCPY), self.blocks.get(i).copied()) {
+                let _ = crate::hle_crt::GAME.set(f);
+                self.blocks[i] = Some(crate::hle_crt::strncpy_block);
+            }
+        }
+        for addr in crate::hle_commit::PARAM_ENTRIES {
+            let i = (addr - BLOCK_BASE) as usize >> 2;
+            if let (true, Some(Some(game))) = (crate::hle_commit::mode().is_some() && crate::hooks::native_draws_on() && !self.hooks.contains_key(&addr), self.blocks.get(i).copied()) {
+                self.blocks[i] = Some(crate::hle_commit::param_block_for(addr, game));
+            } else if std::env::var_os("LMA_HLE_LOG").is_some() {
+                eprintln!("LMA_HLE_LOG: native set {addr:#x} not installed (hook {}, block {})", self.hooks.contains_key(&addr), self.blocks.get(i).is_some_and(|b| b.is_some()));
+            }
+        }
+        // LMA_HLE_RESOLVE (#171 M1b step 2): plain Resolves on the host, the game's behind them
+        let i = (crate::hooks::D3D_RESOLVE - BLOCK_BASE) as usize >> 2;
+        if let (true, Some(Some(game))) = (crate::hooks::resolve_mode().is_some() && crate::hooks::native_draws_on() && !self.hooks.contains_key(&crate::hooks::D3D_RESOLVE), self.blocks.get(i).copied()) {
+            self.blocks[i] = Some(crate::hooks::resolve_block_for(game));
         }
         // the AI transfer search's filter rejects what it cheaply can natively, the game's function behind it (#39)
         let i = (crate::hooks::SEARCH_FILTER - BLOCK_BASE) as usize >> 2;
@@ -1036,11 +1144,13 @@ impl Machine {
                 let name = imp.name;
                 *self.calls.entry(name).or_default() += 1;
                 let watched = self.watch.map(|w| (w, self.mem.read32(w)));
-                let t0 = std::time::Instant::now();
+                let t0 = host_timing().then(std::time::Instant::now);
                 let _p = crate::prof::span(crate::prof::Cat::Kernel);
                 let flow = self.hle(name);
                 drop(_p);
-                self.timing[1] += t0.elapsed();
+                if let Some(t0) = t0 {
+                    self.timing[1] += t0.elapsed();
+                }
                 if let Some((w, before)) = watched {
                     let after = self.mem.read32(w);
                     if after != before {
@@ -1258,9 +1368,12 @@ impl Machine {
             self.audio.catching_up = behind;
             self.audio.next_frame += period;
         }
+        // a movie's sound is the guest mixer's, not XACT's: it runs while one plays (#772)
+        let movie = crate::native_audio::enabled() && self.vfs.movie_open();
+        crate::native_audio::set_movie(movie);
         // LMA_NATIVE_AUDIO=2: the frame is the host engine's; the guest callback (its mixer, the XMA
         // hardware it drives) no longer runs
-        if crate::native_audio::replaces_mixer() {
+        if crate::native_audio::replaces_mixer() && !movie {
             if !crate::native_audio::device_pulls() {
                 self.audio.submit(&[0u8; 6 * crate::audio::FRAME * 4]);
             }
@@ -2513,6 +2626,10 @@ fn write_snapshot(path: &std::path::Path, snap: &Snapshot, tail: &[u8]) -> std::
 
 impl Machine {
     fn snapshot(&self) -> Snapshot {
+        self.snapshot_with(self.mem.snapshot_pages())
+    }
+
+    fn snapshot_with(&self, pages: Vec<(u32, Vec<u8>)>) -> Snapshot {
         Snapshot {
             magic: SNAPSHOT_MAGIC.into(),
             image_base: self.image_base,
@@ -2532,7 +2649,7 @@ impl Machine {
             input: self.input.clone(),
             vfs: self.vfs.save_state(),
             gpu: self.gpu.save_state(),
-            pages: self.mem.snapshot_pages(),
+            pages,
         }
     }
 
@@ -2540,7 +2657,9 @@ impl Machine {
     pub fn save_state(&mut self, path: &std::path::Path) -> std::io::Result<u64> {
         self.par_join();
         self.cp_join();
-        // GPU writes still in flight (resolve copies, deferred fence writes) belong in the state
+        // GPU writes still in flight (resolve copies, deferred fence writes) belong in the state, and
+        // so do the copies HLE kept on the GPU (#1029)
+        self.gpu.land_kept(&mut self.mem);
         self.gpu.fence(&mut self.mem);
         let snap = self.snapshot();
         if let Some(dir) = path.parent() {
@@ -2587,6 +2706,8 @@ impl Machine {
         // were freed. They are in the free list above too (older builds reuse them at once); a
         // state that resumed with them free handed them out early and the match diverged.
         bincode::serialize_into(&mut enc, &self.phys_quarantine).map_err(std::io::Error::other)?;
+        // the native draws' records the command buffer still names (#171), appended the same way
+        bincode::serialize_into(&mut enc, &crate::hle_gfx::saved_draws()).map_err(std::io::Error::other)?;
         Ok(enc)
     }
 
@@ -2596,10 +2717,16 @@ impl Machine {
     pub fn save_state_background(&mut self, path: std::path::PathBuf) -> std::thread::JoinHandle<std::io::Result<u64>> {
         self.par_join();
         self.cp_join();
+        self.gpu.land_kept(&mut self.mem);
         self.gpu.fence(&mut self.mem);
-        let snap = self.snapshot();
+        // the pages copy-on-write where the platform can (the copy then runs on the thread below)
+        let cow = self.mem.snapshot_cow();
+        let mut snap = if cow.is_some() { self.snapshot_with(Vec::new()) } else { self.snapshot() };
         let tail = self.state_tail();
         std::thread::spawn(move || {
+            if let Some(c) = cow {
+                snap.pages = c.pages();
+            }
             let tail = tail?;
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)?;
@@ -2635,6 +2762,8 @@ impl Machine {
         let xma_on: Vec<bool> = bincode::deserialize_from(&mut dec).unwrap_or_default();
         // the physical quarantine; older states have none (their quarantined blocks are free)
         let quarantine: std::collections::VecDeque<(u64, u32, u32)> = bincode::deserialize_from(&mut dec).unwrap_or_default();
+        // the native draws' records (#171); older states have none
+        let hle_draws: Option<(u32, Vec<Option<crate::hle_gfx::HleDraw>>)> = bincode::deserialize_from(&mut dec).unwrap_or_default();
         if snap.magic != SNAPSHOT_MAGIC || snap.image_base != self.image_base {
             return Err(std::io::Error::other("not a save state for this game/build"));
         }
@@ -2658,6 +2787,7 @@ impl Machine {
             }
         }
         self.phys_quarantine = quarantine;
+        crate::hle_gfx::load_draws(hle_draws);
         self.notifications = snap.notifications;
         self.vregions = snap.vregions;
         self.committed = snap.committed.into_iter().collect();

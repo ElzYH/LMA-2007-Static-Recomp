@@ -101,7 +101,7 @@ struct Shared {
     turbo_toggle: bool,
     /// F3 / Ctrl+F: next frame cap.
     cap_cycle: bool,
-    /// F12 / Ctrl+B: a bug report (the maintainer, 22 Oct): state, screenshot and report.txt in reports/.
+    /// F12 / Ctrl+B / BACK + R3 on a pad: a bug report (the maintainer, 22 Oct): state, screenshot and report.txt in reports/.
     report: bool,
     /// The settings menu (F2): a frame cap to switch to, and the cap in force (for the menu).
     cap_set: Option<u32>,
@@ -193,8 +193,34 @@ fn follow_occlusion(mut occluded: MessageReader<bevy::window::WindowOccluded>, m
             let slow = bevy::winit::UpdateMode::reactive_low_power(std::time::Duration::from_millis(250));
             bevy::winit::WinitSettings { focused_mode: slow, unfocused_mode: slow }
         } else {
-            bevy::winit::WinitSettings::game()
+            shown_settings()
         };
+    }
+}
+
+/// Bevy's loop while the window can be seen (#844, battery): an update and a redraw when the game
+/// thread hands over a new frame (`wake_window`), on input, or 25 ms after the last at the latest,
+/// instead of one at every display refresh (120 a second on a ProMotion MacBook, twice the game's
+/// 60). LMA_REDRAW=every keeps the continuous loop.
+fn shown_settings() -> bevy::winit::WinitSettings {
+    if std::env::var("LMA_REDRAW").as_deref() == Ok("every") {
+        return bevy::winit::WinitSettings::game();
+    }
+    let wait = std::time::Duration::from_millis(25);
+    bevy::winit::WinitSettings { focused_mode: bevy::winit::UpdateMode::reactive(wait), unfocused_mode: bevy::winit::UpdateMode::reactive_low_power(wait) }
+}
+
+/// winit's proxy, for the game thread to wake Bevy's loop (`shown_settings`).
+static WAKE: std::sync::OnceLock<winit::event_loop::EventLoopProxy<bevy::winit::WinitUserEvent>> = std::sync::OnceLock::new();
+
+fn keep_wake_proxy(proxy: Res<bevy::winit::EventLoopProxyWrapper>) {
+    let _ = WAKE.set((**proxy).clone());
+}
+
+/// A new frame is waiting: update and draw now.
+fn wake_window() {
+    if let Some(p) = WAKE.get() {
+        let _ = p.send_event(bevy::winit::WinitUserEvent::WakeUp);
     }
 }
 
@@ -215,6 +241,8 @@ struct Menu {
     battery: config::BatterySaver,
     /// Render scale for the next start (1 = 1280x720); this run keeps the one it started with.
     scale: u32,
+    /// How the picture fills the window (`follow_picture`).
+    picture: config::Picture,
     /// Just closed: the Enter/Esc that closed it must not reach the game as A/B (`read_input`)
     /// while it is still held.
     just_closed: bool,
@@ -222,7 +250,7 @@ struct Menu {
 
 impl Default for Menu {
     fn default() -> Self {
-        Menu { open: false, sel: 0, status_line: false, vsync: true, fullscreen: false, size: 0, volume: 100, coop: Coop::Off, battery: config::BatterySaver::OnBattery, scale: 1, just_closed: false }
+        Menu { open: false, sel: 0, status_line: false, vsync: true, fullscreen: false, size: 0, volume: 100, coop: Coop::Off, battery: config::BatterySaver::OnBattery, scale: 1, picture: config::Picture::Stretch, just_closed: false }
     }
 }
 
@@ -234,6 +262,7 @@ enum MenuItem {
     VSync,
     Window,
     WindowSize,
+    Picture,
     RenderScale,
     Volume,
     Coop,
@@ -241,7 +270,7 @@ enum MenuItem {
     Close,
 }
 
-const MENU_ITEMS: [MenuItem; 10] = [MenuItem::FrameCap, MenuItem::Battery, MenuItem::VSync, MenuItem::Window, MenuItem::WindowSize, MenuItem::RenderScale, MenuItem::Volume, MenuItem::Coop, MenuItem::StatusLine, MenuItem::Close];
+const MENU_ITEMS: [MenuItem; 11] = [MenuItem::FrameCap, MenuItem::Battery, MenuItem::VSync, MenuItem::Window, MenuItem::WindowSize, MenuItem::Picture, MenuItem::RenderScale, MenuItem::Volume, MenuItem::Coop, MenuItem::StatusLine, MenuItem::Close];
 
 /// Co-op controls (the maintainer, 22 Oct: "play co-op with one controller, or keyboard and controller").
 /// The game's two-player career takes turns (each manager plays his own days), so one pad can be
@@ -320,7 +349,7 @@ impl Menu {
     fn from_config(cfg: &config::Config) -> Self {
         let size = config::WINDOW_SIZES.iter().position(|&s| s == cfg.window_size()).unwrap_or(0);
         audio_out::VOLUME.store(cfg.volume() as u32, std::sync::atomic::Ordering::Relaxed);
-        Menu { status_line: cfg.status_line_shown(), vsync: cfg.vsync(), fullscreen: cfg.fullscreen, size, volume: cfg.volume(), coop: Coop::from_config(cfg.coop.as_deref()), battery: cfg.battery_saver(), scale: cfg.render_scale(), ..Menu::default() }
+        Menu { status_line: cfg.status_line_shown(), vsync: cfg.vsync(), fullscreen: cfg.fullscreen, size, volume: cfg.volume(), coop: Coop::from_config(cfg.coop.as_deref()), battery: cfg.battery_saver(), scale: cfg.render_scale(), picture: cfg.picture(), ..Menu::default() }
     }
 
     /// Change `item` by `step` (-1 / +1; Enter is +1). Returns whether a setting changed.
@@ -334,6 +363,11 @@ impl Menu {
             MenuItem::VSync => self.vsync = !self.vsync,
             MenuItem::Window => self.fullscreen = !self.fullscreen,
             MenuItem::WindowSize => self.size = (self.size as i32 + step).rem_euclid(config::WINDOW_SIZES.len() as i32) as usize,
+            MenuItem::Picture => {
+                let all = config::Picture::ALL;
+                let i = all.iter().position(|&p| p == self.picture).unwrap_or(0) as i32;
+                self.picture = all[(i + step).rem_euclid(all.len() as i32) as usize];
+            }
             MenuItem::RenderScale => self.scale = (self.scale as i32 - 1 + step).rem_euclid(config::RENDER_SCALE_MAX as i32) as u32 + 1,
             MenuItem::Volume => self.volume = (self.volume as i32 + 10 * step).clamp(0, 100) as u8,
             MenuItem::Coop => {
@@ -357,6 +391,7 @@ impl Menu {
         c.coop = self.coop.config();
         c.battery_saver = Some(self.battery);
         c.render_scale = Some(self.scale);
+        c.picture = Some(self.picture);
         if let Err(e) = c.save() {
             warn!("could not save the settings: {e}");
         }
@@ -368,7 +403,7 @@ impl Menu {
         let onoff = |b: bool| if b { "on" } else { "off" };
         let [w, h] = config::WINDOW_SIZES[self.size];
         format!(
-            "Settings (F2)\n\n{}Frame cap      < {} >\n{}Battery saver  < {} >\n{}VSync          < {} >\n{}Window         < {} >\n{}Window size    < {w} x {h} >\n{}Render scale   < {} >{}\n{}Volume         < {}% >\n{}Co-op          < {} >\n{}Status line    < {} >\n{}Close\n\nUp/Down select, Left/Right change, Enter/Esc close",
+            "Settings (F2)\n\n{}Frame cap      < {} >\n{}Battery saver  < {} >\n{}VSync          < {} >\n{}Window         < {} >\n{}Window size    < {w} x {h} >\n{}Picture        < {} >\n{}Render scale   < {} >{}\n{}Volume         < {}% >\n{}Co-op          < {} >\n{}Status line    < {} >\n{}Close\n\nUp/Down select, Left/Right change, Enter/Esc close",
             mark(MenuItem::FrameCap),
             cap_label(cap),
             mark(MenuItem::Battery),
@@ -378,6 +413,8 @@ impl Menu {
             mark(MenuItem::Window),
             if self.fullscreen { "fullscreen" } else { "windowed" },
             mark(MenuItem::WindowSize),
+            mark(MenuItem::Picture),
+            self.picture.label(),
             mark(MenuItem::RenderScale),
             format!("{}x ({}p)", self.scale, 720 * self.scale),
             if self.scale == runtime::gpu_wgpu::res_scale() { "" } else { "  (on next start)" },
@@ -577,7 +614,16 @@ fn main() {
                 ..default()
             }),
             ..default()
-        });
+        })
+        // 2 task threads, not one per core: a 2D window gains nothing from more, and each pool
+        // thread wakes every frame (#844)
+        .set(bevy::app::TaskPoolPlugin { task_pool_options: bevy::app::TaskPoolOptions::with_num_threads(2) })
+        // the window draws one textured quad: no render thread of its own (pipelined rendering adds a
+        // thread and a hand-off every frame), and no bevy_audio, which kept a second output stream
+        // mixing silence all session (the game's sound is audio_out's and menu_sound's, on cpal)
+        // (#844: idle inbox -13% CPU, night match -5%, fps unchanged)
+        .disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>()
+        .disable::<bevy::audio::AudioPlugin>();
     match render_creation {
         Some(rc) => app.add_plugins(plugins.set(bevy::render::RenderPlugin { render_creation: rc, ..default() })),
         None => app.add_plugins(plugins),
@@ -594,14 +640,15 @@ fn main() {
         .init_resource::<menu_sound::MenuSounds>()
         .init_non_send::<menu_sound::MenuStream>()
         .insert_resource(key_map)
-        .add_systems(Startup, setup)
-        .add_systems(Update, (set_window_icon, follow_occlusion))
+        .insert_resource(shown_settings())
+        .add_systems(Startup, (setup, keep_wake_proxy))
+        .add_systems(Update, (set_window_icon, follow_occlusion, follow_picture))
         .insert_resource(Menu::from_config(&cfg))
         .init_resource::<Turn>()
         .insert_resource(device::InputKind::default())
         .insert_resource(install::Install::default())
         .insert_resource(prepare_state)
-        .add_systems(Update, (install::on_drop, install::browse, install::follow, prepare::follow, device::track, device::glyphs, launcher::input, menu_sound::follow, launcher::show, menu_input, read_input, show_frame).chain())
+        .add_systems(Update, (install::on_drop, install::browse, install::follow, prepare::follow, prepare::open_log, device::track, device::glyphs, launcher::input, menu_sound::follow, launcher::show, menu_input, read_input, show_frame).chain())
         .add_systems(Update, (launcher::shot, window_shot));
     // LMA_LOSE_DEVICE=<frames> (#302, testing): destroy the window's GPU device every that many
     // frames, as a driver reset would
@@ -713,7 +760,7 @@ fn spawn_game(xex_path: String, mod_id: Option<String>, software: bool, link: Li
             warn!("audio off (LMA_AUDIO=0): the game runs no sound engine, and Football One highlights will hang (#280)");
         }
         let mute = std::env::var("LMA_AUDIO_MUTE").as_deref() == Ok("1");
-        let _sound = if !m.audio.enabled || mute { None } else if runtime::native_audio::replaces_mixer() { audio_out::start_native() } else { audio_out::start(m.audio.out.clone(), m.audio.underruns.clone()) };
+        let _sound = if !m.audio.enabled || mute { None } else if runtime::native_audio::replaces_mixer() { audio_out::start_native(m.audio.out.clone()) } else { audio_out::start(m.audio.out.clone(), m.audio.underruns.clone()) };
         // frame skip: rasterise and show every Nth guest frame (LMA_RENDER_EVERY, else the config's
         // render_every). Without it, real time skips adaptively (#56), so the game keeps its own
         // frame rate however slow rendering is; with LMA_DETERMINISTIC=1 the default stays a fixed 3.
@@ -1138,6 +1185,7 @@ fn spawn_game(xex_path: String, mod_id: Option<String>, software: bool, link: Li
                 let mut sh = link.0.lock().unwrap();
                 if frame.is_some() {
                     sh.frame = frame;
+                    wake_window();
                 }
                 let secs = started.elapsed().as_secs_f64();
                 // LMA_AUDIO (#199): the audio invariants, when any has fired
@@ -1214,7 +1262,7 @@ fn on_render_error(error: &bevy::render::error_handler::RenderError, _: &mut Wor
     RenderErrorPolicy::StopRendering
 }
 
-/// A bug report (F12 / Ctrl+B, the maintainer 22 Oct): `reports/<date>-<time>/` beside the game with the
+/// A bug report (F12 / Ctrl+B / BACK + R3, the maintainer 22 Oct): `reports/<date>-<time>/` beside the game with the
 /// state at that moment (loads with F9-style `LMA_LOAD`), a screenshot (written with the next
 /// frame) and report.txt (version, mod, system, game clock, fps). Nothing leaves the PC: the player
 /// sends the folder. The state holds game memory, so it never goes on a GitHub issue. With the black
@@ -1314,7 +1362,9 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
         RenderAssetUsages::default(),
     );
     let handle = images.add(image);
-    commands.spawn(Camera2d);
+    // the picture scales with the window (F2's Picture, `follow_picture`); it was a pixel per
+    // point, so a phone showed only the middle of it and a big window put bars all round
+    commands.spawn((Camera2d, Projection::from(OrthographicProjection { scaling_mode: config::Picture::default().scaling(W as f32, H as f32), ..OrthographicProjection::default_2d() })));
     commands.spawn((Sprite { image: handle.clone(), custom_size: Some(Vec2::new(W as f32, H as f32)), ..default() }, Transform::default()));
     let _ = SCREEN_ID.set(handle.id());
     commands.insert_resource(Screen(handle));
@@ -1420,6 +1470,20 @@ fn menu_input(keys: Res<ButtonInput<KeyCode>>, mut menu: ResMut<Menu>, link: Res
     }
 }
 
+/// The camera follows F2's Picture setting (fit, fill or stretch the 16:9 picture to the window),
+/// set again only when the setting changes (`applied`: the mode the camera has).
+fn follow_picture(menu: Res<Menu>, mut applied: Local<Option<config::Picture>>, mut cameras: Query<&mut Projection, With<Camera2d>>) {
+    if *applied == Some(menu.picture) {
+        return;
+    }
+    for mut p in &mut cameras {
+        if let Projection::Orthographic(o) = &mut *p {
+            o.scaling_mode = menu.picture.scaling(W as f32, H as f32);
+            *applied = Some(menu.picture);
+        }
+    }
+}
+
 #[allow(clippy::type_complexity)]
 fn show_frame(
     link: Res<Link>,
@@ -1463,6 +1527,24 @@ fn show_frame(
                 }
             }
         }
+    }
+}
+
+/// The pad's bug-report chord: BACK + the right stick's click (R3).
+const REPORT_CHORD: u16 = button::BACK | button::RIGHT_THUMB;
+
+/// The bug-report chord was just completed on a pad: both of its buttons (BACK, R3) are held and one
+/// of them went down this frame, so holding the chord reports once.
+fn report_chord(held: [bool; 2], just: [bool; 2]) -> bool {
+    held[0] && held[1] && (just[0] || just[1])
+}
+
+/// A pad's buttons as the game sees them: the bug-report chord, while both are held, is the app's.
+fn without_report_chord(buttons: u16) -> u16 {
+    if buttons & REPORT_CHORD == REPORT_CHORD {
+        buttons & !REPORT_CHORD
+    } else {
+        buttons
     }
 }
 
@@ -1545,6 +1627,17 @@ fn read_input(keys: Res<ButtonInput<KeyCode>>, mouse: Res<ButtonInput<MouseButto
             p.buttons &= !chord;
         }
     }
+    // the bug report from a pad (F12's, BACKLOG "report bugs"): BACK + the right stick's click, on
+    // any pad; like co-op's chord it never reaches the game
+    let report_pad = gamepads.iter().take(4).any(|gp| {
+        report_chord(
+            [gp.pressed(GamepadButton::Select), gp.pressed(GamepadButton::RightThumb)],
+            [gp.just_pressed(GamepadButton::Select), gp.just_pressed(GamepadButton::RightThumb)],
+        )
+    });
+    for p in &mut pads {
+        p.buttons = without_report_chord(p.buttons);
+    }
     // whose turn it is, in the title while the pad is shared
     let title = match menu.coop {
         Coop::SharedPad => format!("LMA Manager 2007 (native port) - player {}'s turn", if turn.0 { 2 } else { 1 }),
@@ -1564,7 +1657,7 @@ fn read_input(keys: Res<ButtonInput<KeyCode>>, mouse: Res<ButtonInput<MouseButto
     sh.load |= hotkey(KeyCode::F9, KeyCode::KeyL);
     sh.turbo_toggle |= hotkey(KeyCode::F1, KeyCode::KeyT);
     sh.cap_cycle |= hotkey(KeyCode::F3, KeyCode::KeyF);
-    sh.report |= hotkey(KeyCode::F12, KeyCode::KeyB);
+    sh.report |= hotkey(KeyCode::F12, KeyCode::KeyB) || report_pad;
     // latch new presses until the game thread has picked them up
     sh.latched |= pad.buttons & !sh.pad.buttons;
     sh.pad = pad;
@@ -1573,6 +1666,38 @@ fn read_input(keys: Res<ButtonInput<KeyCode>>, mouse: Res<ButtonInput<MouseButto
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_cap_round_trips_and_rejects_unknown_values() {
+        if std::env::var_os("LMA_FPS_CAP").is_some() {
+            return; // the variable wins over the file
+        }
+        let dir = std::env::temp_dir().join(format!("lma-app-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(load_cap(&dir), 60, "no settings file: 60");
+        for cap in CAPS {
+            save_cap(&dir, cap).unwrap();
+            assert_eq!(load_cap(&dir), cap);
+        }
+        std::fs::write(settings_path(&dir), "fps_cap=45\n").unwrap();
+        assert_eq!(load_cap(&dir), 60, "a cap outside CAPS: 60");
+        std::fs::write(settings_path(&dir), "other=1\nfps_cap= 30 \n").unwrap();
+        assert_eq!(load_cap(&dir), 30, "found on any line, spaces trimmed");
+        std::fs::write(settings_path(&dir), "fps_cap=fast\n").unwrap();
+        assert_eq!(load_cap(&dir), 60, "unparsable: 60");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(cap_label(60), "cap 60");
+        assert_eq!(cap_label(120), "cap 120 (60 until interpolation)");
+    }
+
+    #[test]
+    fn take_flag_removes_every_copy() {
+        let mut args: Vec<String> = ["a.xex", "--software", "x", "--software"].iter().map(|s| s.to_string()).collect();
+        assert!(take_flag(&mut args, "--software"));
+        assert_eq!(args, ["a.xex", "x"]);
+        assert!(!take_flag(&mut args, "--software"));
+        assert_eq!(args, ["a.xex", "x"]);
+    }
 
     /// Icons decode to RGBA whatever their PNG colour type: the game's title icon is RGB (an opaque
     /// alpha added).
@@ -1586,6 +1711,24 @@ mod tests {
             enc.write_header().unwrap().write_image_data(&[10, 20, 30, 40, 50, 60]).unwrap();
         }
         assert_eq!(png_rgba(&rgb), Some((vec![10, 20, 30, 255, 40, 50, 60, 255], 2, 1)));
+    }
+
+    /// The pad's bug report (BACK + R3): it fires on the press that completes the chord, once while
+    /// it is held, and in either order; the game never sees the chord, only the buttons beside it.
+    #[test]
+    fn the_report_chord_fires_once_and_stays_out_of_the_game() {
+        // BACK held, R3 goes down: report; R3 held, BACK goes down: report
+        assert!(report_chord([true, true], [false, true]));
+        assert!(report_chord([true, true], [true, false]));
+        // both held from an earlier frame: no second report
+        assert!(!report_chord([true, true], [false, false]));
+        // one of them alone: nothing
+        assert!(!report_chord([true, false], [true, false]));
+        assert!(!report_chord([false, true], [false, true]));
+        let chord = button::BACK | button::RIGHT_THUMB;
+        assert_eq!(without_report_chord(chord | button::A), button::A);
+        assert_eq!(without_report_chord(button::BACK), button::BACK, "BACK alone is the game's");
+        assert_eq!(without_report_chord(button::RIGHT_THUMB | button::B), button::RIGHT_THUMB | button::B);
     }
 
     /// Co-op (the maintainer, 22 Oct): off as before (keyboard + first pad are player 1); keyboard and pad

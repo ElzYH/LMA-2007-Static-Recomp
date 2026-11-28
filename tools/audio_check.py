@@ -15,7 +15,10 @@ import struct
 import subprocess
 import sys
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # riff() works without it; the checks need it
+    np = None
 
 
 def riff(data, channels, rate):
@@ -46,21 +49,30 @@ def noise(pcm, channels, rate):
     return out
 
 
-def main():
-    d = sys.argv[1]
+def compare(ours, ref):
+    """(max difference, first sample off by more than 2 or None) over the common length."""
+    n = min(len(ours), len(ref))
+    diff = int(np.abs(ours[:n] - ref[:n]).max()) if n else 0
+    first = int(np.argmax(np.abs(ours[:n] - ref[:n]) > 2)) if diff > 2 else None
+    return diff, first
+
+
+def main(argv=sys.argv):
+    if len(argv) != 2 or np is None:
+        sys.exit("usage: tools/audio_check.py <LMA_XMA_DUMP dir> (needs numpy and ffmpeg)")
+    d = argv[1]
     tmp = os.path.join(d, ".ref.wav")
     bad = 0
     for x in sorted(glob.glob(os.path.join(d, "ctx*.xma"))):
         m = re.search(r"ctx(\d+)_(\d+)_(\d)ch_(\d+)\.xma$", x)
         ctx, seq, ch, rate = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
-        data = open(x, "rb").read()
+        with open(x, "rb") as f:
+            data = f.read()
         ours = np.fromfile(x[:-4] + ".pcm", dtype="<i2").astype(np.int32)
         if len(data) == 0:
             continue
         ref = reference(data, ch, rate, tmp)
-        n = min(len(ours), len(ref))
-        diff = int(np.abs(ours[:n] - ref[:n]).max()) if n else 0
-        first = int(np.argmax(np.abs(ours[:n] - ref[:n]) > 2)) if diff > 2 else None
+        diff, first = compare(ours, ref)
         nz = noise(ours, ch, rate)
         status = "ok"
         if diff > 2:

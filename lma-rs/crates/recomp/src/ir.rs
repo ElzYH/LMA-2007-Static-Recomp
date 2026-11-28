@@ -209,7 +209,9 @@ fn decode_raw(w: u32, pc: u32) -> Op {
         // rotate doubleword: MD forms read rS, MDS (xo >= 4) rS and rB; rldimi (MD xo 3) inserts into rA,
         // so it reads rA too (#145: missing, the day's number formatter 0x821664d0 built its divide-by-
         // power-of-ten constant on a stale r11)
-        30 => helper(
+        // sub-ops 0..4 native (rldicl, rldicr, rldic, rldimi, rldcl/rldcr: `n::md30`)
+        30 => op(
+            if bits(w, 27, 29) <= 4 { Kind::Native } else { Kind::Helper },
             cr0(Regs::of(&[g(a)])),
             match bits(w, 27, 29) {
                 3 => Regs::of(&[g(d), g(a)]),
@@ -261,9 +263,12 @@ fn decode_raw(w: u32, pc: u32) -> Op {
                     }
                 }
                 _ => match bits(w, 21, 30) {
-                    0 | 32 => helper(Regs::of(&[Regs::cr(bits(w, 6, 8)), Regs::FPSCR]), Regs::of(&[fa, fb, Regs::FPSCR])), // fcmpu/fcmpo
-                    // fneg, fmr, fnabs, fabs, frsp: native without the record (M2)
-                    40 | 72 | 136 | 264 | 12 if !rc && w >> 26 == 63 => native(defs, Regs::of(&[fb, Regs::FPSCR])),
+                    // fcmpu/fcmpo: the cr field only (`n::fcmp`; the FPSCR isn't written)
+                    0 | 32 if w >> 26 == 63 => native(Regs::of(&[Regs::cr(bits(w, 6, 8))]), Regs::of(&[fa, fb])),
+                    0 | 32 => helper(Regs::of(&[Regs::cr(bits(w, 6, 8)), Regs::FPSCR]), Regs::of(&[fa, fb, Regs::FPSCR])),
+                    // fneg, fmr, fnabs, fabs, frsp, fctiwz, fctidz, fcfid: native without the record
+                    // (fctiw/fctid read FPSCR[RN]: helpers)
+                    40 | 72 | 136 | 264 | 12 | 15 | 815 | 846 if !rc && w >> 26 == 63 => native(defs, Regs::of(&[fb, Regs::FPSCR])),
                     40 | 72 | 136 | 264 | 12 | 14 | 15 | 814 | 815 | 846 => {
                         let uses = Regs::of(&[fb, Regs::FPSCR]);
                         helper(defs, if rc { uses.with(Regs::cr(1)) } else { uses })
@@ -323,8 +328,8 @@ fn decode31(w: u32, pc: u32) -> Op {
         if rc {
             uses = uses.with(Regs::SO); // cr0's SO bit copies so
         }
-        // only the plain add/subf/mullw/neg (no OE) are native in M1
-        let kind = if !oe && matches!(xo9, 266 | 40 | 235 | 104) { Kind::Native } else { Kind::Helper };
+        // every form without OE is native (`n::xo`); OE sets ov/so, through the helper
+        let kind = if !oe { Kind::Native } else { Kind::Helper };
         return op(kind, defs, uses);
     }
     let f = Regs::cr(bits(w, 6, 8));
@@ -360,8 +365,8 @@ fn decode31(w: u32, pc: u32) -> Op {
         54 | 86 | 246 | 278 | 598 | 854 | 982 => native(Regs::NONE, Regs::NONE),
         1014 => helper(Regs::of(&[Regs::MEM]), ea),
         // FP indexed loads/stores (fpx_mem)
-        535 | 567 | 599 | 631 => helper(Regs::of(&[Regs::fpr(d)]).union(if xo & 32 != 0 { Regs::of(&[g(a)]) } else { Regs::NONE }), ea.with(Regs::MEM)),
-        663 | 695 | 727 | 759 | 983 => helper(Regs::of(&[Regs::MEM]).union(if xo & 32 != 0 && xo != 983 { Regs::of(&[g(a)]) } else { Regs::NONE }), ea.with(Regs::fpr(d))),
+        535 | 567 | 599 | 631 => native(Regs::of(&[Regs::fpr(d)]).union(if xo & 32 != 0 { Regs::of(&[g(a)]) } else { Regs::NONE }), ea.with(Regs::MEM)),
+        663 | 695 | 727 | 759 | 983 => native(Regs::of(&[Regs::MEM]).union(if xo & 32 != 0 && xo != 983 { Regs::of(&[g(a)]) } else { Regs::NONE }), ea.with(Regs::fpr(d))),
         // VMX indexed loads/stores and lvsl/lvsr
         6 | 38 | 7 | 39 | 103 | 359 | 519 | 775 | 1031 | 1287 | 1543 | 1799 => helper(Regs::of(&[Regs::VR]), ea.with(Regs::MEM)),
         135 | 391 | 647 | 903 | 1159 | 1415 | 1671 | 1927 => helper(Regs::of(&[Regs::MEM]), ea.with(Regs::VR)),
@@ -482,8 +487,12 @@ pub(crate) mod tests {
                     out.push((opcd << 26) | regs | (fc << 6) | (xo5 << 1) | rc);
                 }
             }
-            for xo in [12u32, 40, 72, 136, 264] {
+            for xo in [12u32, 40, 72, 136, 264, 15, 815, 846] {
                 out.push((63 << 26) | (d << 21) | (b << 11) | (xo << 1) | rc);
+            }
+            // fcmpu / fcmpo into a random field (bits 21..22 clear)
+            for xo in [0u32, 32] {
+                out.push((63 << 26) | ((d & 0x1C) << 21) | (a << 16) | (b << 11) | (xo << 1));
             }
             // rlwinm / rlwimi / rlwnm
             let (sh, mb, me) = (r(rng, 32), r(rng, 32), r(rng, 32));
@@ -529,6 +538,22 @@ pub(crate) mod tests {
             // 64-bit rotates
             out.push((30 << 26) | regs | (sh << 11) | (mb << 6) | rc);
             out.push((30 << 26) | regs | (sh << 11) | (mb << 6) | (1 << 2) | rc);
+            // every sub-op 0..3 with the sixth sh and mb bits, and rldcl / rldcr (sub-op 4)
+            for sub in 0u32..4 {
+                out.push((30 << 26) | regs | (sh << 11) | (mb << 6) | (r(rng, 2) << 5) | (sub << 2) | (r(rng, 2) << 1) | rc);
+            }
+            for x in [8u32, 9] {
+                out.push((30 << 26) | regs | (mb << 6) | (r(rng, 2) << 5) | (x << 1) | rc);
+            }
+            // FP indexed loads and stores, and the update forms (ra != 0)
+            for xo in [535u32, 599, 663, 727, 983] {
+                out.push((31 << 26) | regs | (xo << 1));
+            }
+            if a != 0 {
+                for xo in [567u32, 631, 695, 759] {
+                    out.push((31 << 26) | regs | (xo << 1));
+                }
+            }
         }
         out
     }
@@ -714,7 +739,13 @@ pub fn eval_native(op: &Op, c: &mut guest::cpu::Cpu, m: &mut guest::mem::Memory)
                 30 => -fa.mul_add(fc, -fb),
                 31 => -fa.mul_add(fc, fb),
                 _ => match bits(w, 21, 30) {
+                    0 | 32 => {
+                        c.cr[bits(w, 6, 8) as usize] = n::fcmp(fa, fb);
+                        return true;
+                    }
                     12 => fb as f32 as f64,
+                    15 | 815 => n::fctiz(bits(w, 21, 30), fb),
+                    846 => n::fcfid(fb),
                     40 => -fb,
                     72 => fb,
                     136 => -fb.abs(),
@@ -736,6 +767,7 @@ pub fn eval_native(op: &Op, c: &mut guest::cpu::Cpu, m: &mut guest::mem::Memory)
             }
             c.gpr[a] = e as u64;
         }
+        30 if bits(w, 27, 29) <= 4 => set!(c, a, n::md30(w, c.gpr[d], c.gpr[a], c.gpr[b])),
         58 => {
             let ds = (w & 0xFFFC) as i16 as i32;
             match w & 3 {
@@ -763,14 +795,11 @@ pub fn eval_native(op: &Op, c: &mut guest::cpu::Cpu, m: &mut guest::mem::Memory)
             let xo = bits(w, 21, 30);
             let xo9 = bits(w, 22, 30);
             if guest::rec::XO_ARITH.contains(&xo9) {
-                let (x, y) = (c.gpr[a], c.gpr[b]);
-                let v = match xo9 {
-                    266 => x.wrapping_add(y),
-                    40 => y.wrapping_sub(x),
-                    235 => n::mullw(x, y),
-                    104 => n::neg(x),
-                    _ => return false,
-                };
+                if bits(w, 21, 21) == 1 {
+                    return false; // OE
+                }
+                let (v, ca) = n::xo(xo9, c.gpr[a], c.gpr[b], c.ca);
+                c.ca = ca;
                 set!(c, d, v);
                 return true;
             }
@@ -865,6 +894,20 @@ pub fn eval_native(op: &Op, c: &mut guest::cpu::Cpu, m: &mut guest::mem::Memory)
                     c.gpr[a] = e as u64;
                 }
                 54 | 86 | 246 | 278 | 598 | 854 | 982 => {}
+                // FP indexed loads and stores (`rec::fpx_mem`): the update forms write the address
+                // back to ra
+                535 | 567 | 599 | 631 | 663 | 695 | 727 | 759 | 983 => {
+                    match xo {
+                        535 | 567 => c.fpr[d] = f32::from_bits(m.read32(ea)) as f64,
+                        599 | 631 => c.fpr[d] = f64::from_bits(m.read64(ea)),
+                        663 | 695 => m.write32(ea, (c.fpr[d] as f32).to_bits()),
+                        727 | 759 => m.write64(ea, c.fpr[d].to_bits()),
+                        _ => m.write32(ea, c.fpr[d].to_bits() as u32),
+                    }
+                    if matches!(xo, 567 | 631 | 695 | 759) {
+                        c.gpr[a] = ea as u64;
+                    }
+                }
                 _ => return false,
             }
         }

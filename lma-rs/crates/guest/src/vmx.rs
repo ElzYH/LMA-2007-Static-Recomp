@@ -195,6 +195,12 @@ impl Cpu {
                 v[4 * i..4 * i + 4].copy_from_slice(&x.to_be_bytes());
                 v
             }
+            "stvehx" => {
+                let ea = self.ea_vx(ra, rb) & !1;
+                let i = ((ea >> 1) & 7) as usize;
+                mem.write(ea, &vd_old[2 * i..2 * i + 2]);
+                return Ok(());
+            }
             "stvewx" => {
                 let ea = self.ea_vx(ra, rb) & !3;
                 let i = ((ea >> 2) & 3) as usize;
@@ -232,7 +238,8 @@ impl Cpu {
                 from_f(std::array::from_fn(|i| x[i].mul_add(y[i], z[i])))
             }
             "vnmsubfp" => {
-                let (x, y, z) = (f(&va), f(&vc), f(&vb));
+                // standard: -(a*c - b); 128 (no vC field: bits 23..25 are its opcode): -(a*d - b)
+                let (x, y, z) = (f(&va), f(if is128 { &vd_old } else { &vc }), f(&vb));
                 from_f(std::array::from_fn(|i| -(x[i].mul_add(y[i], -z[i]))))
             }
             "vmsum3fp" => msum3_f(&va, &vb),
@@ -287,6 +294,7 @@ impl Cpu {
             "vslh" => zip_h(&va, &vb, |x, y| x << (y & 15)),
             "vsrh" => zip_h(&va, &vb, |x, y| x >> (y & 15)),
             "vsrah" => zip_h(&va, &vb, |x, y| ((x as i16) >> (y & 15)) as u16),
+            "vsrab" => std::array::from_fn(|i| ((va[i] as i8) >> (vb[i] & 7)) as u8),
             "vrlh" => zip_h(&va, &vb, |x, y| x.rotate_left((y & 15) as u32)),
             "vslw" => zip_w(&va, &vb, |x, y| x << (y & 31)),
             "vsrw" => zip_w(&va, &vb, |x, y| x >> (y & 31)),
@@ -376,6 +384,32 @@ impl Cpu {
                     if base == "vpkswss" { sat_i16(v) } else { v.clamp(0, 65535) as u16 }
                 }))
             }
+            "vpkd3d" => {
+                // VX128_4: type = UIMM >> 2, pack = UIMM & 3, shift = bits 24..25. Only the forms the
+                // game has (#145): its code splats word 0 (32-bit packs, pack 1 shift 3) or words 0-1
+                // (64-bit, pack 2 shift 2) right after, so those words take the packed value and the
+                // rest keep vD's. D3DCOLOR takes 3.0-biased lanes (the game feeds 3.0 - x), clamped to
+                // 3.0..3.0 + 255 * 2^-22, their low mantissa byte as A R G B from w x y z.
+                let x = f(&vb);
+                let byte = |v: f32| {
+                    let v = if v.is_nan() { 3.0 } else { v.clamp(3.0, f32::from_bits(0x4040_00FF)) };
+                    v.to_bits() & 0xFF
+                };
+                let hp = |a: f32, b: f32| (f32_to_f16(a) as u32) << 16 | f32_to_f16(b) as u32;
+                let (n, packed) = match uimm5 >> 2 {
+                    0 => (1, [byte(x[3]) << 24 | byte(x[0]) << 16 | byte(x[1]) << 8 | byte(x[2]), 0]),
+                    3 => (1, [hp(x[0], x[1]), 0]),
+                    5 => (2, [hp(x[0], x[1]), hp(x[2], x[3])]),
+                    _ => return Err(unimpl()),
+                };
+                let (pack, shift) = (uimm5 & 3, bits(wd, 24, 25));
+                if !matches!((n, pack, shift), (1, 1, 3) | (2, 2, 2)) {
+                    return Err(unimpl());
+                }
+                let mut d = w(&vd_old);
+                d[..n].copy_from_slice(&packed[..n]);
+                from_w(d)
+            }
             "vupkd3d" => {
                 // VX128_3: type = UIMM >> 2. Packed data sits in the last word(s) of VB.
                 let x = w(&vb);
@@ -427,6 +461,32 @@ impl Cpu {
         self.vr[r.d] = out;
         Ok(())
     }
+}
+
+/// f32 -> IEEE half, rounding to nearest even (subnormals kept, overflow to infinity, NaN quiet).
+fn f32_to_f16(x: f32) -> u16 {
+    let b = x.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xFF) as i32;
+    let man = b & 0x7F_FFFF;
+    if exp == 0xFF {
+        return sign | 0x7C00 | if man != 0 { 0x200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 0x1F {
+        return sign | 0x7C00;
+    }
+    let (half, rem, mid) = if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = man | 0x80_0000;
+        let s = (14 - e) as u32;
+        (m >> s, m & ((1 << s) - 1), 1 << (s - 1))
+    } else {
+        ((e as u32) << 10 | man >> 13, man & 0x1FFF, 0x1000)
+    };
+    sign | (if rem > mid || (rem == mid && half & 1 == 1) { half + 1 } else { half }) as u16
 }
 
 /// IEEE half (low 16 bits of `h`) -> f32 bits.

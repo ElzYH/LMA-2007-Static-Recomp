@@ -193,6 +193,34 @@ pub static TUNE: [AtomicI32; N] = {
     a
 };
 
+/// The index of the tunable called `name`, worked out when the parts compile: the recompiled code
+/// calls `tune(const { guest::tune::idx("name") })`, so a key added or moved in `TUNABLES` can't hand
+/// parts generated before it another key's value, and a renamed or removed one stops them compiling.
+pub const fn idx(name: &str) -> usize {
+    let mut i = 0;
+    while i < TUNABLES.len() {
+        if same(TUNABLES[i].name.as_bytes(), name.as_bytes()) {
+            return i;
+        }
+        i += 1;
+    }
+    panic!("a tunable the parts name is gone from guest::tune: run lma-recomp again")
+}
+
+const fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Tunable `i`'s value (what the recompiled code calls).
 #[inline(always)]
 pub fn tune(i: usize) -> i64 {
@@ -229,6 +257,15 @@ pub fn reset() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idx_finds_every_tunable_by_name() {
+        for (k, t) in TUNABLES.iter().enumerate() {
+            assert_eq!(idx(t.name), k, "{}", t.name);
+        }
+        const FIRST: usize = idx(TUNABLES[0].name);
+        assert_eq!(FIRST, 0);
+    }
 
     #[test]
     fn every_tunable_is_a_supported_instruction_with_its_vanilla_value_in_range() {

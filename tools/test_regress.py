@@ -21,6 +21,10 @@ if e.get("LMA_SEARCH_PREFILTER") == "check":
 if e.get("LMA_PEEK"):
     print("  r3 " + e.get("STUB_REGS", "1") + " " + e["LMA_PEEK"])
     open("last_run.log", "w").write("kernel " + e.get("STUB_KERNEL", "k"))
+if e.get("LMA_HLE_D3D") == "check":
+    for row in e.get("STUB_HLE", "0x82339ca8:100:0,0x823393d0:50:0").split(","):
+        entry, n, d = row.split(":")
+        print(f"  entry {entry}: {n} draw packets, {d} with other state differences")
 if e.get("LMA_FRAMES"):
     os.makedirs("frames", exist_ok=True)
     for f in e["LMA_FRAMES"].split(","):
@@ -107,6 +111,19 @@ class Regress(unittest.TestCase):
         code, out = self.regress("--only", "frames", "--ref", ref)
         self.assertEqual(code, 1)
         self.assertIn("FAIL frames match: 0/3 identical", out)
+
+    def test_hle_check_fails_a_bounded_entry_that_drew_nothing(self):
+        code, out = self.regress("--only", "hle")
+        self.assertEqual(code, 0, out)
+        code, out = self.regress("--only", "hle", env={"STUB_HLE": "0x82339ca8:100:0"})
+        self.assertNotEqual(code, 0, out)  # BeginVertices' hook stopped firing: 0/0 is not a pass
+        self.assertIn("none drawn", out)
+        self.cfg["frames"][0]["hle_entries"] = ["0x82339ca8"]
+        self.write_cfg()
+        code, out = self.regress("--only", "hle", env={"STUB_HLE": "0x82339ca8:100:0"})
+        self.assertEqual(code, 0, out)  # a case that legitimately draws none of it says so
+        code, out = self.regress("--only", "hle", env={"STUB_HLE": "0x82339ca8:100:1"})
+        self.assertNotEqual(code, 0, out)  # 1% over DrawIndexedVertices' 0.1% bound
 
     def test_replays_only_with_long(self):
         self.cfg["replays"] = [{"name": "s4", "cli": self.cli, "userdata": self.states, "steps": [], "compare": []}]

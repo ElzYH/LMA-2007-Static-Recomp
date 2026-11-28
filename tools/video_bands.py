@@ -6,6 +6,7 @@ while the frame is mostly pitch. Consecutive hits (gap <= 3 frames) count as one
 the maintainer's video of 13 Oct (build c34e4ae, night match, 29 s): 12 events, e.g. frames 175 and 739.
 The pitch rows default to 35-75% of the video's height (a phone held at the screen); adjust them
 when the game window sits elsewhere. Needs ffmpeg and numpy; the video itself stays local.
+Tests: tools/test_video_bands.py
 """
 import argparse, subprocess, sys
 import numpy as np
@@ -62,14 +63,4 @@ def main():
 
 
 if __name__ == '__main__':
-    if len(sys.argv) > 1 and sys.argv[1] == '--selftest':
-        pitch = np.zeros((10, 10, 3), int)
-        pitch[..., 1] = 160
-        pitch[..., 2] = 40
-        assert scores(pitch) == (1.0, 0.0)
-        pitch[8:, :, 2] = 200  # a band over the bottom fifth
-        assert scores(pitch) == (0.8, 0.2)
-        assert events([1, 2, 3, 10, 30, 32]) == [[1, 2, 3], [10], [30, 32]]
-        print('selftest OK')
-    else:
-        main()
+    main()

@@ -131,6 +131,7 @@ class Package(unittest.TestCase):
         os.chmod(os.path.join(repo, "lma-rs", "tools", "run.sh"), 0o755)
         open(os.path.join(repo, ".gitignore"), "w").write("parts/\n")
         git("add", ".")
+        git("update-index", "--chmod=+x", "lma-rs/tools/run.sh")  # Windows: chmod sets no exec bit
         git("commit", "-qm", "x")
         os.makedirs(os.path.join(repo, "parts"))
         open(os.path.join(repo, "parts", "gb00.rs"), "w").write("ignored\n")

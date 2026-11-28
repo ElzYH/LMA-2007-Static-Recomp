@@ -115,7 +115,8 @@ fn reads_during_state_loads_never_fault() {
 /// recompiled code's fast loads and stores need no translation (#6). The same bytes as through
 /// `translate`, across 64 KB pages and the 0xBFFFFFFF/0xC0000000 edge too; 0xE0000000.. still
 /// goes through `translate` (physical + 0x1000); a snapshot holds the alias range once.
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+/// Windows maps no alias (0xC0000000.. goes through `translate` in software), but the guest must
+/// see the same bytes either way, so the test runs there too, without the snapshot check (#816).
 #[test]
 fn alias_range_is_the_same_memory() {
     let mut m = Memory::new();
@@ -143,6 +144,7 @@ fn alias_range_is_the_same_memory() {
     let mut edge = [0u8; 32];
     m.read(0xDFFF_FFF0, &mut edge);
     assert_eq!(edge, data[..32]);
+    #[cfg(not(windows))]
     assert!(m.snapshot_pages().iter().all(|(i, _)| !(0xC000..0xE000).contains(i)));
 }
 
@@ -199,4 +201,23 @@ fn many_memories_commit_only_what_they_touch() {
     let r = ms[0].reader();
     let t = std::thread::spawn(move || r.read32(0x5000_0000));
     assert_eq!(t.join().unwrap(), 0);
+}
+
+/// The black box's background saves (`Memory::snapshot_cow`, Apple): the copy-on-write pages are
+/// what `snapshot_pages` returns, and keep their bytes while the game writes on.
+#[test]
+fn copy_on_write_pages_are_the_saved_pages_and_keep_their_bytes() {
+    let mut m = Memory::new();
+    for (k, a) in [0x4000_0010u32, 0x4001_0000, 0x4002_fffc, 0x8200_0000, 0xC000_0020].into_iter().enumerate() {
+        m.write32(a, 0x1000 + k as u32);
+    }
+    m.write32(0x5000_0000, 1);
+    m.write32(0x5000_0000, 0); // touched, all zero: not saved
+    let Some(cow) = m.snapshot_cow() else { return }; // a platform without it copies instead
+    let want = m.snapshot_pages();
+    m.write32(0x4000_0010, 0xdead_beef);
+    m.write32(0xC000_0020, 0xdead_beef);
+    m.write32(0x6000_0000, 7); // a page touched after the snapshot isn't in it
+    assert_eq!(cow.pages(), want);
+    assert_eq!(m.read32(0x4000_0010), 0xdead_beef);
 }

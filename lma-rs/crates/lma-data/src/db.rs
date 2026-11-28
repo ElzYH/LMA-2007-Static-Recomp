@@ -219,6 +219,22 @@ pub const SIDES: Field = f("sides", 221, 3, 0);
 /// Rooney and Robben 3). 360 only.
 pub const FOOT: Field = f("foot", 156, 2, 0);
 
+/// Years at the current club, 0..35 (#870): the game's `ub6TimeAtClub`, named by its player-record
+/// check 0x82118590 (vanilla: Maldini 22, Giggs 16, Gerrard 8, Drogba 2). The transfer motivation
+/// score (0x82187958) counts it towards staying, and a player at 0 (signed this season) costs 1.7 x
+/// his asking price (0x8218a208). 360 only.
+pub const TIME_AT_CLUB: Field = f("time_at_club", 199, 6, 0);
+/// How readily a player settles somewhere new, 0..8 (#870): the game's `ub4Adaptability` (its record
+/// check clamps it to 8). 4 +-1 for most of vanilla, 6..8 for some foreign stars (Henry, Cech, Essien),
+/// 0..2 for some unsettled ones. Feeds the transfer motivation score (0x82187958). 360 only.
+pub const ADAPTABILITY: Field = f("adaptability", 188, 4, 0);
+/// The `fitness` slot of `RATINGS` (bit 96) is the game's `ub7SkillPotential` (#870), not a fitness:
+/// its record check names it, vanilla's values fall with age past the current ability (Walcott 17,
+/// rated 60: 99; Maldini 38, rated 77: 24), the overall (0x8211f4c8) leaves it out, and the season
+/// rollover (0x821455f0) lowers it at 18, 23 and 27 for players short of it. Its column keeps the name
+/// `fitness` so existing CSVs and mappings still load.
+pub const POTENTIAL: Field = RATINGS[16];
+
 /// The 17 ratings in the order the squad screen lists them. Goalkeepers reuse slots:
 /// reach=tackling, awareness=marking, distribution=passing, handling=technique,
 /// reflexes=shot_accuracy, aerial=heading, agility=pace.
@@ -239,6 +255,7 @@ pub const RATINGS: [Field; 17] = [
     f("temperament", 78, 7, 0),
     f("stamina", 205, 7, 0),
     f("strength", 224, 7, 0),
+    // the game's ub7SkillPotential (#870): see `POTENTIAL`
     f("fitness", 96, 7, 0),
 ];
 
@@ -1032,6 +1049,19 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fields the game's player-record check names (#870) sit between their neighbours: age
+    /// (183..187), adaptability (188..191), squad number (192..198), time at club (199..204), stamina
+    /// (205..211); potential is the `fitness` slot at bit 96.
+    #[test]
+    fn named_record_fields_fit_between_their_neighbours() {
+        assert_eq!((POTENTIAL.name, POTENTIAL.pos, POTENTIAL.width), ("fitness", 96, 7));
+        assert_eq!(AGE.pos + AGE.width, ADAPTABILITY.pos);
+        assert_eq!(ADAPTABILITY.pos + ADAPTABILITY.width, SQUAD_NUMBER.pos);
+        assert_eq!(SQUAD_NUMBER.pos + SQUAD_NUMBER.width, TIME_AT_CLUB.pos);
+        let stamina = RATINGS.iter().find(|f| f.name == "stamina").unwrap();
+        assert_eq!(TIME_AT_CLUB.pos + TIME_AT_CLUB.width, stamina.pos);
+    }
 
     /// A name pool as the game stores it: u32 offsets, then NUL-terminated strings.
     fn pool(names: &[&str]) -> Vec<u8> {

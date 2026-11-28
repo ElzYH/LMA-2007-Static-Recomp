@@ -32,6 +32,10 @@ enum Cmd {
     Present { regs: Vec<(u32, [u32; BLOCK])>, fb: u32, w: u32, h: u32 },
     /// The command processor stopped (guest code runs next): the backend's `sync`.
     Sync,
+    /// The backend's `resolve_dest` (HLE D3D, #171).
+    ResolveDest { lo: u32, hi: u32 },
+    /// Changed register blocks, then the backend's `resolve_rect` (a native Resolve, #171 M1b).
+    ResolveRect { regs: Vec<(u32, [u32; BLOCK])>, rect: [i32; 4] },
 }
 
 /// Render-thread time spent on commands (not waiting for them), in ns, and frames it presented:
@@ -140,6 +144,17 @@ pub struct ThreadedBackend<B: RenderBackend + 'static> {
 const SNAP_MAX: u32 = 16 << 10;
 
 impl<B: RenderBackend + 'static> ThreadedBackend<B> {
+    /// A resolve was sent (a copy draw or a native Resolve): remember (generously) where its copy
+    /// lands, for `complete_range`.
+    fn note_resolve(&mut self, regs: &[u32]) {
+        if regs[RB_COPY_CONTROL] >> 20 & 3 != 3 && regs[RB_COPY_DEST_BASE] != 0 {
+            let pitch = (regs[RB_COPY_DEST_PITCH] & 0x3FFF).max(32).next_multiple_of(32);
+            let rows = match (regs[RB_COPY_DEST_PITCH] >> 16) & 0x3FFF { 0 => 2048, h => h }.next_multiple_of(32);
+            let lo = crate::gpu::phys(regs[RB_COPY_DEST_BASE]);
+            self.resolves.push_back((self.sent, lo, lo.saturating_add(pitch * rows * 4)));
+        }
+    }
+
     pub fn new(inner: B, reader: MemReader) -> Self {
         let name = inner.name();
         let inner = Arc::new(Mutex::new(inner));
@@ -339,6 +354,12 @@ fn render_loop<B: RenderBackend>(inner: Arc<Mutex<B>>, shared: Arc<Shared>, read
                     }
                 }
                 Cmd::Sync => b.sync(&mut mem),
+                Cmd::ResolveDest { lo, hi } => b.resolve_dest(lo, hi),
+                Cmd::ResolveRect { regs: d, rect } => {
+                    b.regs_dirty(&dirty_blocks(&d));
+                    apply(&mut regs, d);
+                    b.resolve_rect(&regs, &mut mem, rect);
+                }
             }
             seq += 1;
             let t = b.write_ticket();
@@ -413,13 +434,18 @@ impl<B: RenderBackend + 'static> RenderBackend for ThreadedBackend<B> {
             }
         }
         self.send(Cmd::Draw { regs: d, vs: v, ps: p, init, index_base, snap, texcheck });
-        if regs[RB_MODECONTROL] & 7 == 6 && regs[RB_COPY_CONTROL] >> 20 & 3 != 3 && regs[RB_COPY_DEST_BASE] != 0 {
-            // a resolve: remember (generously) where its copy lands, for `complete_range`
-            let pitch = (regs[RB_COPY_DEST_PITCH] & 0x3FFF).max(32).next_multiple_of(32);
-            let rows = match (regs[RB_COPY_DEST_PITCH] >> 16) & 0x3FFF { 0 => 2048, h => h }.next_multiple_of(32);
-            let lo = crate::gpu::phys(regs[RB_COPY_DEST_BASE]);
-            self.resolves.push_back((self.sent, lo, lo.saturating_add(pitch * rows * 4)));
+        if regs[RB_MODECONTROL] & 7 == 6 {
+            self.note_resolve(regs);
         }
+    }
+
+    fn resolve_rect(&mut self, regs: &[u32], mem: &mut dyn GuestMem, rect: [i32; 4]) {
+        if !self.threaded {
+            return self.inline(|b| b.resolve_rect(regs, mem, rect));
+        }
+        let d = self.reg_deltas(regs);
+        self.send(Cmd::ResolveRect { regs: d, rect });
+        self.note_resolve(regs);
     }
 
     fn present(&mut self, regs: &[u32], mem: &mut dyn GuestMem, fb: u32, w: u32, h: u32) -> Option<Image> {
@@ -491,6 +517,12 @@ impl<B: RenderBackend + 'static> RenderBackend for ThreadedBackend<B> {
         self.inner.lock().unwrap().fence(mem);
     }
 
+    fn land_kept(&mut self, mem: &mut dyn GuestMem) {
+        self.quiesce();
+        self.apply_spill(mem);
+        self.inner.lock().unwrap().land_kept(mem);
+    }
+
     fn complete_range(&mut self, mem: &mut dyn GuestMem, lo: u32, hi: u32) {
         if self.threaded {
             // wait only for the resolves still landing that may write [lo, hi)
@@ -530,6 +562,13 @@ impl<B: RenderBackend + 'static> RenderBackend for ThreadedBackend<B> {
 
     fn shaders_dirty(&mut self) {
         self.shaders_dirty = true;
+    }
+
+    fn resolve_dest(&mut self, lo: u32, hi: u32) {
+        if !self.threaded {
+            return self.inline(|b| b.resolve_dest(lo, hi));
+        }
+        self.send(Cmd::ResolveDest { lo, hi });
     }
 
     fn write_ticket(&self) -> u64 {
@@ -622,6 +661,29 @@ mod tests {
             (Vec::new(), Vec::new())
         }
         fn set_targets(&mut self, _edram: Vec<Vec4>, _depth: Vec<f32>) {}
+        fn resolve_dest(&mut self, lo: u32, _hi: u32) {
+            self.0.lock().unwrap().push((u32::MAX, lo));
+        }
+    }
+
+    /// HLE D3D's resolve destinations (#171) reach the backend between the draws they were sent
+    /// between, on the render thread and inline alike.
+    #[test]
+    fn resolve_dests_keep_their_place_among_draws() {
+        let mut mem = Memory::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut b = ThreadedBackend::new(Recorder(seen.clone()), mem.reader());
+        let regs = vec![0u32; crate::gpu::REG_COUNT];
+        let (vs1, vs2, ps) = ([1u32, 9], [2u32, 9], [10u32, 9]);
+        b.set_async_fence(true);
+        b.draw(&regs, &mut mem, 0, 0, &vs1, &ps);
+        b.resolve_dest(0x100, 0x200);
+        b.shaders_dirty();
+        b.draw(&regs, &mut mem, 0, 0, &vs2, &ps);
+        b.set_async_fence(false); // drains the render thread; inline from here
+        b.resolve_dest(0x300, 0x400);
+        b.draw(&regs, &mut mem, 0, 0, &vs2, &ps);
+        assert_eq!(*seen.lock().unwrap(), vec![(1, 10), (u32::MAX, 0x100), (2, 10), (u32::MAX, 0x300), (2, 10)]);
     }
 
     /// What a draw sends of the registers (`reg_deltas`): everything the first time, then only

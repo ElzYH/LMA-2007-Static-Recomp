@@ -16,9 +16,28 @@ pub type Hook = fn(&mut Machine) -> bool;
 /// D3D runtime entry points (map and signatures on #6).
 pub const D3D_DRAW_VERTICES: u32 = 0x8233_98A0;
 pub const D3D_DRAW_INDEXED_VERTICES: u32 = 0x8233_9CA8;
-pub const D3D_DRAW_VERTICES_UP: u32 = 0x8233_93D0;
+/// BeginVertices (immediate-mode UI draws; its EndVertices 0x82339880 commits the packet), first
+/// mapped as DrawVerticesUP.
+pub const D3D_BEGIN_VERTICES: u32 = 0x8233_93D0;
+/// `Resolve(device, flags, source rect*, dest texture*, dest point*, level, slice, clear colour*,
+/// f1 clear z, clear stencil, parameters*)`: copies a render target out of EDRAM into a texture.
 pub const D3D_RESOLVE: u32 = 0x8234_02F8;
-pub const D3D_SWAP: u32 = 0x8233_6958;
+/// The Swap (#171): one call a frame, writes the XE_SWAP packet through VdSwap.
+pub const D3D_SWAP: u32 = 0x8233_F488;
+/// The ring buffer's setup (VdInitializeRingBuffer; at device creation), first mapped as Swap.
+pub const D3D_RING_INIT: u32 = 0x8233_6958;
+/// D3D calls that write GPU state into the command buffer themselves (#171 M2, map on #171):
+/// SetRenderTarget (and the thunk the game calls), SetDepthStencilSurface, Clear (and the entry
+/// BeginTiling's per-tile clears use), 0x8233df48 (SetShaderGPRAllocation's tail), BeginTiling,
+/// EndTiling, SetPredication. Clear and 0x8233df48 flush the state groups first, as Resolve does.
+pub const D3D_STATE_WRITERS: [u32; 9] = [0x8233_DF40, 0x8233_D930, 0x8233_DC60, 0x8233_E4E8, 0x8233_ED20, 0x8233_DF48, 0x8234_88A0, 0x8234_8D98, 0x8234_8718];
+const D3D_PARTIAL_FLUSH: [u32; 2] = [0x8233_E4E8, 0x8233_DF48];
+/// The device's command buffer: the last word written (`+0x28`, packets go at +4 on), and the
+/// highest cursor that still has 0xa0 bytes of room (`+0x30`; past it the runtime asks
+/// 0x82336620 for space). A texture header's fetch constant (6 words) is at `+0x1c`.
+const DEVICE_CURSOR: u32 = 0x28;
+const DEVICE_CURSOR_LIMIT: u32 = 0x30;
+const TEXTURE_FETCH: u32 = 0x1c;
 
 /// The game's club badge setter, `set_badge(club uid, Badge.mng entry)` (r3, r4). At database load
 /// the game gives every club its country's crest (entry 200 + country) and then the 72 clubs of a
@@ -131,13 +150,158 @@ pub fn installed() -> Vec<(u32, Hook)> {
         Ok("count") => out.extend([(PLAYER_OVERALL, observe as Hook), (PLAYER_ROLE, observe as Hook)]),
         _ => {}
     }
-    if std::env::var("LMA_HLE_D3D").as_deref() != Ok("1") {
+    let mode = hle_mode();
+    if mode == "check" {
+        // M2 (#171): the draws (and Resolve's copy draw) snapshot the device shadow for the command
+        // processor to check at their packets; everything still runs as before
+        out.extend([D3D_DRAW_VERTICES, D3D_DRAW_INDEXED_VERTICES, D3D_BEGIN_VERTICES, D3D_RESOLVE].map(|a| (a, snapshot_draw as Hook)));
+        out.extend(D3D_STATE_WRITERS.map(|a| (a, mark_state_writer as Hook)));
         return out;
     }
-    debug_assert!([D3D_DRAW_VERTICES, D3D_DRAW_INDEXED_VERTICES, D3D_DRAW_VERTICES_UP, D3D_RESOLVE, D3D_SWAP].iter().all(|a| ADDRESSES.contains(a)));
-    // first stage: observe only (count calls per frame), every function still runs as before
-    out.extend([D3D_DRAW_VERTICES, D3D_DRAW_INDEXED_VERTICES, D3D_DRAW_VERTICES_UP, D3D_RESOLVE, D3D_SWAP].iter().map(|&a| (a, observe as Hook)));
+    if mode != "1" && mode != "2" {
+        return out;
+    }
+    if mode == "2" {
+        // M2 (#171, experimental): DrawIndexedVertices on the host (a block: `draw_indexed_block_for`);
+        // Resolve as in 1, unless LMA_HLE_RESOLVE makes it a block too (`resolve_block_for` marks the ones it leaves)
+        if resolve_mode().is_none() {
+            out.push((D3D_RESOLVE, d3d_resolve as Hook));
+        }
+        return out;
+    }
+    debug_assert!([D3D_DRAW_VERTICES, D3D_DRAW_INDEXED_VERTICES, D3D_BEGIN_VERTICES, D3D_RESOLVE, D3D_SWAP].iter().all(|a| ADDRESSES.contains(a)));
+    // the draws and the swap are counted (the game's functions still run); a resolve marks its
+    // destination in the command stream, so the copy stays on the GPU (#171 M1)
+    out.extend([D3D_DRAW_VERTICES, D3D_DRAW_INDEXED_VERTICES, D3D_BEGIN_VERTICES, D3D_SWAP].iter().map(|&a| (a, observe as Hook)));
+    out.push((D3D_RESOLVE, d3d_resolve as Hook));
     out
+}
+
+/// A PM4 type-3 NOP the hooks write into the device's command buffer: the command processor
+/// skips NOPs, and `gpu::Gpu` reads this one as a message from the HLE path, in stream order
+/// with the draws around it: `[header, HLE_MAGIC, op, args...]`.
+pub const HLE_MAGIC: u32 = 0x484C_4531; // "HLE1"
+/// `[HLE_MAGIC, HLE_RESOLVE_DEST, lo, hi]`: the next resolves into guest physical [lo, hi) go to a
+/// texture the game made (Resolve's destination), so they stay on the GPU.
+pub const HLE_RESOLVE_DEST: u32 = 1;
+/// `[HLE_MAGIC, HLE_DRAW, id]`: the host draw record `id` (`Gpu::hle_draws`) is drawn here.
+pub const HLE_DRAW: u32 = 2;
+
+/// Writes `words` as one HLE NOP packet at the device's command-buffer cursor; false (nothing
+/// written) when the buffer needs the runtime to make room first. On guest memory, so native
+/// blocks (which have no Machine) write it too.
+fn hle_packet_mem(mem: &mut crate::mem::Memory, device: u32, words: &[u32]) -> bool {
+    let cur = mem.read32(device + DEVICE_CURSOR);
+    // the runtime's own check: at most the limit, then 0xa0 bytes fit
+    if cur == 0 || cur > mem.read32(device + DEVICE_CURSOR_LIMIT) || (words.len() + 2) * 4 > 0xa0 {
+        return false;
+    }
+    mem.write32(cur + 4, 0xC000_1000 | (words.len() as u32) << 16); // NOP, words.len() + 1 data words
+    mem.write32(cur + 8, HLE_MAGIC);
+    for (i, &w) in words.iter().enumerate() {
+        mem.write32(cur + 12 + 4 * i as u32, w);
+    }
+    mem.write32(device + DEVICE_CURSOR, cur + 4 * (words.len() as u32 + 2));
+    true
+}
+
+/// The copy registers a D3D Resolve sends (#171 M1b), derived from its arguments as the runtime's
+/// Resolve (0x823402f8) does: [RB_COPY_CONTROL, RB_COPY_DEST_BASE (as the runtime stores it: untiled, under
+/// predicated tiling each tile's packet moves it by the tile origin), RB_COPY_DEST_PITCH,
+/// RB_COPY_DEST_INFO, and the texel size in bytes (the per-tile base offset's unit)]. Arguments: device, Flags, pSourceRect (or 0), the destination texture,
+/// pDestPoint (or 0). None for what the derivation doesn't cover (mip levels and slices, no source
+/// surface to read the sample count from).
+pub fn resolve_copy(mem: &mut crate::mem::Memory, dev: u32, flags: u32, rect: u32, tex: u32, point: u32, level: u32, slice: u32) -> Option<[u32; 5]> {
+    if tex == 0 || level != 0 || slice != 0 {
+        return None;
+    }
+    let f: [u32; 6] = std::array::from_fn(|i| mem.read32(tex + TEXTURE_FETCH + 4 * i as u32));
+    let src = flags & 7;
+    let mut flags = flags;
+    if flags & 0x70 == 0 {
+        // the source surface's sample count picks the sample select
+        let rt = if src == 4 { mem.read32(dev + 0x2F98) } else { mem.read32(dev + (src + 0xBE2) * 4) };
+        if rt == 0 {
+            return None;
+        }
+        flags |= match mem.read16(rt + 0x18) & 3 {
+            0 => 0x10,
+            1 => 0x50,
+            _ => 0x70,
+        };
+    }
+    let border = (f[3] >> 30 & 2) + 1;
+    let stacked = f[5] & 0x600 == 0x400;
+    let h = if stacked { f[2] >> 11 & 0x7FF } else { f[2] >> 13 & 0x1FFF } + border;
+    let pitch = f[0] >> 17 & 0x3FE0;
+    let base = f[1] & 0xFFFF_F000;
+    let bpp = (mem.read16(0x8202_DE20 + (f[1] & 0x3F) * 2) >> 3 & 0x1F) as u32;
+    let (left, top) = if rect == 0 { (0, 0) } else { (mem.read32(rect), mem.read32(rect + 4)) };
+    let (dx, dy) = if point == 0 { (0, 0) } else { (mem.read32(point), mem.read32(point + 4)) };
+    let rows = h.wrapping_sub(dy);
+    let off = (dy.wrapping_sub(top).wrapping_mul(pitch)).wrapping_add(dx.wrapping_sub(left).wrapping_mul(32)).wrapping_mul(bpp);
+    let dest = off.wrapping_add(((base >> 20) + 0x200) & 0x1000).wrapping_add(base & 0x1FFF_FFFF);
+    let fmt = match f[1] & 0x3F {
+        0x36 => 7,
+        0x37 => 0x10,
+        0x38 => 0x11,
+        0x1B => 0x1E,
+        0x1C => 0x1F,
+        0x1D => 0x20,
+        0x16 | 0x17 => 6,
+        x => x,
+    };
+    let swap = (f[0] >> 2 & 3 == 1) as u32;
+    let endian = if [0x1E, 0x1F, 0x20, 0x24, 0x25, 0x26, 0x39, 0x3F].contains(&fmt) { 7 } else if f[3] & 1 == 1 { swap + 2 } else { swap };
+    let mut info = ((((((f[3] & 0xE != 0) as u32) << 8 | flags >> 26) << 3 | endian) << 6 | fmt) << 7) | (f[1] >> 6 & 3);
+    if stacked {
+        info |= (slice << 4) & 0x70 | 8;
+    }
+    let select = if flags & 0x2000 != 0 { 3 } else if src == 4 { 0 } else { 1 };
+    let control = select << 20 | (flags & 0x377).wrapping_sub(0x10);
+    Some([control, dest, (rows << 16) & 0x3FFF_0000 | pitch & 0x3FFF, info, bpp])
+}
+
+/// The guest physical bytes a texture header's level 0 covers (32-bit texels, tiles of 32x32):
+/// what a resolve into it may write.
+pub fn texture_range(fetch: &[u32; 6]) -> (u32, u32) {
+    let t = crate::raster::TexInfo::from_fetch(fetch);
+    let lo = crate::gpu::phys(t.base);
+    let pitch = (t.pitch.max(t.width) + 31) & !31;
+    (lo, lo.saturating_add(pitch * ((t.height + 31) & !31) * 4))
+}
+
+/// Resolve calls in check mode by kind: [calls, with a clear, under tiling, mip/slice, plain copies].
+pub static RESOLVE_KINDS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Resolves marked, and declined: (marked, no destination texture, no room in the command buffer).
+pub static HLE_RESOLVES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// `D3D_RESOLVE` (LMA_HLE_D3D=1): marks the destination texture's memory in the command stream
+/// (`HLE_RESOLVE_DEST`), then the runtime's Resolve runs as before. LMA_HLE_LOG=1 prints the
+/// tally every 600 resolves.
+pub fn d3d_resolve(m: &mut Machine) -> bool {
+    *m.hook_calls.entry(D3D_RESOLVE).or_default() += 1;
+    let (device, tex) = (m.cpu.gpr[3] as u32, m.cpu.gpr[6] as u32);
+    resolve_mark(&mut m.mem, device, tex);
+    false
+}
+
+/// The Resolve hook's marker (`HLE_RESOLVE_DEST` with the destination texture's range), counted.
+fn resolve_mark(mem: &mut crate::mem::Memory, device: u32, tex: u32) {
+    let outcome = if tex == 0 {
+        1
+    } else {
+        let fetch: [u32; 6] = std::array::from_fn(|i| mem.read32(tex + TEXTURE_FETCH + 4 * i as u32));
+        let (lo, hi) = texture_range(&fetch);
+        if hle_packet_mem(mem, device, &[HLE_RESOLVE_DEST, lo, hi]) { 0 } else { 2 }
+    };
+    let n = HLE_RESOLVES[outcome].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *LOG.get_or_init(|| std::env::var("LMA_HLE_LOG").as_deref() == Ok("1")) && outcome == 0 && n % 600 == 0 {
+        let c: Vec<u64> = HLE_RESOLVES.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
+        eprintln!("LMA_HLE_LOG: resolves marked {}, no texture {}, no room {}", c[0], c[1], c[2]);
+    }
 }
 
 /// Whether a fence poll should nap: the read pointer `rd` against the thread's previous poll
@@ -2159,6 +2323,874 @@ fn european_cup_draw_block(c: &mut guest::cpu::Cpu, m: &mut guest::mem::Memory, 
     game(c, m, pc, b)
 }
 
+
+/// A draw entry in check mode (#171 M2): the device's shadow, filed under the guest physical
+/// address the call's packets will start at (after the command-buffer cursor), for the command
+/// processor's check at the draw packet; then the guest function runs as usual.
+fn snapshot_draw(m: &mut Machine) -> bool {
+    let (pc, dev) = (m.cpu.pc, m.cpu.gpr[3] as u32);
+    let at = packets_at(m, dev);
+    // the GPU registers this call's flush leaves (DrawIndexedVertices: r5 BaseVertexIndex)
+    let base_vertex = match pc {
+        D3D_DRAW_INDEXED_VERTICES => Some(m.cpu.gpr[5] as u32),
+        D3D_BEGIN_VERTICES => Some(0),
+        _ => None,
+    };
+    let c = m.gpu.hle_check.get_or_insert_with(Default::default);
+    c.model.flush(&mut m.mem, dev, pc != D3D_RESOLVE, base_vertex);
+    c.model.clear_changes(); // the check compares the whole model, nothing is sent
+    let frame = m.gpu.stats.frames;
+    let c = m.gpu.hle_check.as_mut().unwrap();
+    let mut s = crate::hle_gfx::snapshot(&mut m.mem, pc, dev, &c.model.regs, frame);
+    // DrawIndexedVertices(dev, prim, base vertex, start index, count), BeginVertices(dev, prim, count, stride)
+    let r = |i: usize| m.cpu.gpr[i] as u32;
+    s.lr = m.cpu.lr as u32;
+    if pc == D3D_RESOLVE {
+        // Resolve(dev, Flags, pSourceRect, pDestTexture, pDestPoint, DestLevel, DestSliceOrFace, ...)
+        s.resolve = resolve_copy(&mut m.mem, dev, r(4), r(5), r(6), r(7), r(8), r(9));
+        // which calls a first native Resolve could take (#171 M1b step 2): [calls, a colour or depth
+        // clear (Flags 0x100 / 0x200), predicated tiling on (+0x2a38 bit 4), a mip level or slice]
+        // tiling as Resolve tests it: +0x2a38 bit 4, or bit 5 with every bound target (+0x2f88..0x2f98)
+        // the tiling set's (+0x30a4..0x30b4) or none
+        let flags38 = m.mem.read8(dev + 0x2A38);
+        let tiling = flags38 & 0x10 != 0
+            || flags38 & 0x20 != 0
+                && (0..5).all(|k| {
+                    let bound = m.mem.read32(dev + 0x2F88 + 4 * k);
+                    bound == 0 || bound == m.mem.read32(dev + 0x30A4 + 4 * k)
+                });
+        let c = &RESOLVE_KINDS;
+        c[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        c[1].fetch_add((r(4) & 0x300 != 0) as u64, std::sync::atomic::Ordering::Relaxed);
+        c[2].fetch_add(tiling as u64, std::sync::atomic::Ordering::Relaxed);
+        c[3].fetch_add((r(8) | r(9) != 0) as u64, std::sync::atomic::Ordering::Relaxed);
+        c[4].fetch_add((r(4) & 0x300 == 0 && !tiling && r(8) | r(9) == 0) as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    s.prim_count = match pc {
+        D3D_DRAW_INDEXED_VERTICES => Some((r(4) & 0x3F, r(7))),
+        D3D_BEGIN_VERTICES => Some((r(4) & 0x3F, r(5))),
+        _ => None,
+    };
+    if pc == D3D_DRAW_INDEXED_VERTICES {
+        // candidates (#171 M2): PS code at *(PS+0x18) + *(PSb+0x28), PSb = PS + *(PS+0x40), *(PSb+0x2c)/4
+        // dwords; VS at *(VS+0x1c) + *(VSb), VSb = VS + *(VS+0x380) + 0x368, *(VSb+4)/4 dwords; the
+        // indices at *(IB+0x18) + start x 2 or 4 (IB = device +0x2f84)
+        let rd = |m: &mut Machine, a: u32| if a == 0 { 0 } else { m.mem.read32(a) };
+        let (ps, vs, ib) = (rd(m, dev + 0x3080), rd(m, dev + 0x3084), rd(m, dev + 0x2F84));
+        let psb = if ps != 0 { ps.wrapping_add(rd(m, ps + 0x40)) } else { 0 };
+        let vsb = if vs != 0 { vs.wrapping_add(rd(m, vs + 0x380)).wrapping_add(0x368) } else { 0 };
+        let (ps_a, ps_n) = if psb != 0 { (rd(m, ps + 0x18).wrapping_add(rd(m, psb + 0x28)), rd(m, psb + 0x2C) >> 2) } else { (0, 0) };
+        let (vs_a, vs_n) = if vsb != 0 { (rd(m, vs + 0x1C).wrapping_add(rd(m, vsb)), rd(m, vsb + 4) >> 2) } else { (0, 0) };
+        let ib_base = if ib != 0 { rd(m, ib + 0x18) } else { 0 };
+        let start = m.cpu.gpr[6] as u32;
+        s.cand = Some([vs_a, vs_n, ps_a, ps_n, ib_base.wrapping_add(2 * start), ib_base.wrapping_add(4 * start)]);
+        if ib != 0 {
+            s.ib_words = std::array::from_fn(|k| m.mem.read32(ib + 4 * k as u32));
+        }
+    }
+    let c = m.gpu.hle_check.as_mut().unwrap();
+    c.hooked(at, s);
+    observe(m)
+}
+
+/// The physical address a device call's packets start at (after its command-buffer cursor).
+fn packets_at(m: &mut Machine, dev: u32) -> u32 {
+    let cur = m.mem.read32(dev + DEVICE_CURSOR).wrapping_add(4);
+    // virtual to physical as the runtime converts its own buffers (4 KB-page views sit 0x1000 up)
+    crate::gpu::phys((((cur >> 20) + 0x200) & 0x1000) + (cur & 0x1FFF_FFFF))
+}
+
+/// The bound shaders' microcode for an IM_LOAD: (guest address, dwords) of the vertex and pixel
+/// shader (#171 M2). None while the fields aren't mapped for this case (then the game's draw runs).
+/// Checked against the command processor's IM_LOADs in check mode: both match on 99.6% of the night
+/// match's DrawIndexedVertices packets. Not yet: the VS's second variant and its vfetch patch
+/// (0x823433b0 rewrites the microcode when the declaration or strides change).
+fn shader_microcode(mem: &mut crate::mem::Memory, dev: u32) -> Option<(Option<(u32, u32)>, Option<(u32, u32)>)> {
+    let (ps, vs) = (mem.read32(dev + crate::hle_gfx::DEVICE_PS), mem.read32(dev + crate::hle_gfx::DEVICE_VS));
+    if ps == 0 || vs == 0 {
+        return None;
+    }
+    // PS: *(PS + 0x18) + *(PSb + 0x28), *(PSb + 0x2c) / 4 dwords, PSb = PS + *(PS + 0x40)
+    let psb = ps.wrapping_add(mem.read32(ps + 0x40));
+    let ps_code = (mem.read32(ps + 0x18).wrapping_add(mem.read32(psb + 0x28)), mem.read32(psb + 0x2C) >> 2);
+    // VS: *(VS + 0x1c) + *(VSb), *(VSb + 4) / 4 dwords, VSb = VS + *(VS + 0x380) + 0x368 (variant 0)
+    let vsb = vs.wrapping_add(mem.read32(vs + 0x380)).wrapping_add(0x368);
+    let vs_code = (mem.read32(vs + 0x1C).wrapping_add(mem.read32(vsb)), mem.read32(vsb + 4) >> 2);
+    if ps_code.1 == 0 || vs_code.1 == 0 || ps_code.1 > 0x2000 || vs_code.1 > 0x2000 {
+        return None;
+    }
+    Some((Some(vs_code), Some(ps_code)))
+}
+
+/// The draw's index data: (guest physical base, size dword with the endian bits, 32-bit indices),
+/// from the bound index buffer (SetIndices, device +0x2f84). None while unmapped.
+/// The base matched the command processor on 99.5% of the night match's packets (16-bit indices;
+/// the match has no 32-bit ones). The endian bits are 1 (8-in-16) for now: the 32-bit flag and the
+/// endian field's place in the buffer object come with the Ghidra map.
+fn index_buffer(mem: &mut crate::mem::Memory, dev: u32, start: u32, count: u32) -> Option<(u32, u32, bool)> {
+    let ib = mem.read32(dev + 0x2F84);
+    if ib == 0 {
+        return None;
+    }
+    // IB +0: bit 31 32-bit indices, bits 29-30 the endian swap (the size dword's bits 30-31)
+    let (w0, data) = (mem.read32(ib), mem.read32(ib + 0x18));
+    let endian = (w0 & 0x6000_0000) << 1;
+    Some(if w0 >> 31 == 1 {
+        (crate::gpu::phys(data.wrapping_add((start & 0x3FFF_FFFF) * 4)), (count & 0x7F_FFFF) << 1 | endian, true)
+    } else {
+        (crate::gpu::phys(data.wrapping_add((start & 0x7FFF_FFFF) * 2)), count & 0xFF_FFFF | endian, false)
+    })
+}
+
+fn r64(mem: &mut crate::mem::Memory, a: u32) -> u64 {
+    (mem.read32(a) as u64) << 32 | mem.read32(a + 4) as u64
+}
+
+/// The shader commit's host side for a native draw (0x82343ff0, map on #171): Err (the decline's
+/// reason, `Native::counts`) when it needs the runtime: the relink path, or a vertex shader whose vfetch binding misses its cache (the runtime
+/// patches the microcode in guest memory then). Otherwise the device is left as the commit leaves it:
+/// RB_MODECONTROL's draw mode, the binding's fence and the strides it was made for.
+fn commit_shaders(mem: &mut crate::mem::Memory, dev: u32) -> Result<(), usize> {
+    let m10 = r64(mem, dev + 0x10);
+    if m10 & 0x1E_0000_0000_0000 == 0 {
+        return Ok(()); // no commit this draw
+    }
+    let (ps, vs) = (mem.read32(dev + crate::hle_gfx::DEVICE_PS), mem.read32(dev + crate::hle_gfx::DEVICE_VS));
+    let mut vs_path = m10 >> 51 & 1 == 1;
+    // with a pixel shader the draw mode is 4; changing it forces the vertex shader path
+    let mode = mem.read32(dev + 0x28D4);
+    if mode & 7 != 4 {
+        vs_path = true; // written below, once nothing declines: the game's call must see the old mode
+    }
+    // the relink path (+0x2a3a bit 7, or the PS's interpolants against variant 0's): never taken in
+    // the censuses; the runtime does it
+    // the interpolant masks: the PS descriptor's input mask (P + 0x14, P = PS + 0x28 + *(PS + 0x40))
+    // against variant 0's (D_0 + 0x14, D_0 = VS + 0x368 + *(VS + 0x380))
+    let p = ps.wrapping_add(0x28).wrapping_add(mem.read32(ps + 0x40));
+    let d0 = vs.wrapping_add(0x368).wrapping_add(mem.read32(vs + 0x380));
+    let mismatch = (mem.read32(p + 0x14) ^ mem.read32(d0 + 0x14)) & 0x7FFFF != 0;
+    if (mem.read8(dev + 0x2A3A) & 0x80 != 0 || mismatch) && (vs_path || m10 >> 52 & 1 == 1) {
+        return Err(3);
+    }
+    if vs_path {
+        let decl = mem.read32(dev + 0x2D10);
+        let skip_patch = mem.read32(vs + 0x368) & 0x40 != 0;
+        if decl != 0 && !skip_patch {
+            // the cache: decl id, then the strides of the streams the declaration uses
+            let hit = mem.read32(vs + 0x28) == mem.read32(decl + 0x30)
+                && (r64(mem, vs + 0x30) ^ r64(mem, dev + 0x2FE0)) & r64(mem, decl + 0x20) == 0
+                && (r64(mem, vs + 0x38) ^ r64(mem, dev + 0x2FE8)) & r64(mem, decl + 0x28) == 0;
+            if !hit {
+                return Err(2);
+            }
+        }
+        if mode & 7 != 4 {
+            mem.write32(dev + 0x28D4, mode & !7 | 4);
+        }
+        // the binding is the one in use from this fence on, for these strides
+        let fence = mem.read32(dev + 0x2A1C);
+        mem.write32(vs + 0x40, fence);
+        for k in 0..4 {
+            let w = mem.read32(dev + 0x2FE0 + 4 * k);
+            mem.write32(dev + 0x2D20 + 4 * k, w);
+        }
+    }
+    if vs_path && mode & 7 != 4 {
+        // the model sends RB_MODECONTROL's new mode with the other forced registers
+        mem.write32(dev + 0x10, (m10 >> 32) as u32 | 1 << (51 - 32));
+        mem.write32(dev + 0x14, m10 as u32 | 1 << 3);
+    }
+    Ok(())
+}
+
+/// `D3D_DRAW_INDEXED_VERTICES` natively (LMA_HLE_D3D=2, #171 M2): the GPU registers the runtime's
+/// flush would send (`hle_gfx::Model`), the shaders and the index data go into a host draw record
+/// (`hle_gfx::NATIVE`), and one `HLE_DRAW` NOP in the command buffer names it; the runtime's flush,
+/// its packets and its dirty masks' bookkeeping are skipped (the masks are cleared as it clears
+/// them). False (the game's draw runs) whenever a part isn't known.
+fn draw_indexed_native(c: &mut guest::cpu::Cpu, mem: &mut crate::mem::Memory) -> bool {
+    let r = |i: usize| c.gpr[i] as u32;
+    let (dev, prim, base_vertex, start, count) = (r(3), r(4) & 0x3F, r(5), r(6), r(7));
+    let mut guard = crate::hle_gfx::NATIVE.lock().unwrap();
+    let native = guard.get_or_insert_with(Default::default);
+    native.calls += 1;
+    if native.log && native.calls % (1 << 15) == 0 {
+        let c = native.counts;
+        eprintln!("LMA_HLE_LOG: native draws {}, declined: no shaders/indices/room {}, VS binding to patch {}, relink {}", c[0], c[1], c[2], c[3]);
+    }
+    let decline = |native: &mut crate::hle_gfx::Native, reason: usize| {
+        native.counts[reason] += 1;
+        native.reload = true; // the game's draw may patch the vertex shader: the next record reloads it
+        false
+    };
+    if count == 0 || count > 0xFFFF {
+        return false; // the runtime splits these
+    }
+    let Some((vs, ps)) = shader_microcode(mem, dev) else { return decline(native, 1) };
+    let Some((index_base, index_size, idx32)) = index_buffer(mem, dev, start, count) else { return decline(native, 1) };
+    let cur = mem.read32(dev + DEVICE_CURSOR);
+    if cur == 0 || cur > mem.read32(dev + DEVICE_CURSOR_LIMIT) {
+        return decline(native, 1); // no room for the NOP without the runtime's help
+    }
+    if let Err(reason) = commit_shaders(mem, dev) {
+        return decline(native, reason);
+    }
+    native.model.flush(mem, dev, true, Some(base_vertex));
+    let empty = native.draws.buffers();
+    let (runs, vals) = native.model.take_changes(empty);
+    for k in 0..5 {
+        mem.write32(dev + 8 * k, 0);
+        mem.write32(dev + 8 * k + 4, 0);
+    }
+    // the commit's shadows: SQ_PROGRAM_CNTL, SQ_CONTEXT_MISC, SQ_INTERPOLATOR_CNTL (as the model sent them)
+    for (k, reg) in [0x2180, 0x2181, 0x2182].into_iter().enumerate() {
+        mem.write32(dev + 0x28A0 + 4 * k as u32, native.model.regs[reg]);
+    }
+    let init = count << 16 | prim | if idx32 { 0x800 } else { 0 };
+    let (frame, reload) = (native.frame, std::mem::replace(&mut native.reload, false));
+    let id = native.draws.push(crate::hle_gfx::HleDraw { runs, vals, vs, ps, init, index_base, index_size, frame, reload, resolve: None });
+    native.counts[0] += 1;
+    drop(guard);
+    let written = hle_packet_mem(mem, dev, &[HLE_DRAW, id]);
+    debug_assert!(written, "room was checked");
+    true
+}
+
+/// The game's DrawIndexedVertices behind the native block.
+static DRAW_INDEXED_GAME: std::sync::OnceLock<guest::rec::FuncFn> = std::sync::OnceLock::new();
+
+/// The native draw as a block-table entry (`Machine::install_blocks`, LMA_HLE_D3D=2): called like
+/// recompiled code (a hook would unwind to the dispatcher on every call), the game's function
+/// (`game`) behind it for the draws it declines.
+pub fn draw_indexed_block_for(game: guest::rec::FuncFn) -> guest::rec::FuncFn {
+    let _ = DRAW_INDEXED_GAME.set(game);
+    draw_indexed_block
+}
+
+fn draw_indexed_block(c: &mut guest::cpu::Cpu, m: &mut guest::mem::Memory, pc: u32, b: &mut i64) -> Result<u32, guest::cpu::Stop> {
+    // only a call: a block is also entered mid-function, where a slice that ran out of budget resumes
+    if pc == D3D_DRAW_INDEXED_VERTICES && draw_indexed_native(c, m) {
+        *b -= 1;
+        return Ok(c.lr as u32 & !3);
+    }
+    DRAW_INDEXED_GAME.get().expect("installed through draw_indexed_block_for")(c, m, pc, b)
+}
+
+/// The vertex space BeginVertices asks 0x823359c8 for (`bytes`, 16-aligned), when the game's
+/// allocator would answer at once: the ring path 0x823357c0 without a wrap, and no wait in
+/// 0x823352e8 for the GPU to read past it. (start, end) or None; reads only.
+fn vertex_space(mem: &mut crate::mem::Memory, dev: u32, bytes: u32) -> Option<(u32, u32)> {
+    if mem.read8(dev + 0x2A39) & 0x40 != 0 || mem.read32(dev + 0x3354) != 0 {
+        return None; // out of space before, or the device's own allocator (a critical section and a callback)
+    }
+    let mut at = mem.read32(dev + 0x34B8);
+    if at == 0 {
+        at = mem.read32(dev + 0x2C).wrapping_add(0x3C);
+    }
+    let gen = mem.read32(dev + 0x34BC);
+    let start = (at as u64 + 0xF) & !0xF;
+    let end = start + bytes as u64;
+    if end > mem.read32(dev + 0x34B0) as u64 || start > u32::MAX as u64 {
+        return None; // the ring wraps: the game's
+    }
+    let (start, end) = (start as u32, end as u32);
+    let (lim, lim_gen) = (mem.read32(dev + 0x3290), mem.read32(dev + 0x3294));
+    if !(lim == 0 || (lim_gen.wrapping_sub(gen) != u32::MAX && (lim_gen != gen || end <= lim))) {
+        return None; // 0x823357c0 answers 0
+    }
+    // 0x823352e8: the GPU's read position (generation in the low 2 bits) must be past `end`
+    let ring = mem.read32(dev + 0x2A10);
+    let read = mem.read32(ring.wrapping_add(4));
+    let d = gen.wrapping_sub(read) & 3;
+    if d != 0 && (d != 1 || (read & !3) < end) {
+        return None; // it would wait on the GPU
+    }
+    Some((start, end))
+}
+
+/// `D3D_BEGIN_VERTICES` natively (LMA_HLE_D3D=2, #171; `LMA_HLE_BEGIN=0` keeps the game's): the
+/// immediate-mode draws that are ~98% of the menus' and day screens' draws. The flush and fetch
+/// slot 31 go into a host draw record with an auto-index initiator, one HLE_DRAW NOP stands for the
+/// packets, the vertex space comes from the game's ring as its allocator takes it, and the device
+/// is left as the call leaves it (+0x3314 the cursor EndVertices restores, +0x3318/+0x3320, slot 31
+/// dirty). Returns the vertex address, which the caller fills before EndVertices; the command
+/// processor reads it at the NOP, as at the game's packet. None (nothing written) whenever any part
+/// needs the game: tiling, a wrap or a wait in the allocator, no room, the shaders' cases.
+fn begin_vertices_native(c: &guest::cpu::Cpu, mem: &mut crate::mem::Memory) -> Option<u32> {
+    let r = |i: usize| c.gpr[i] as u32;
+    let (dev, prim, count, stride) = (r(3), r(4) & 0x3F, r(5), r(6));
+    let dwords = count.wrapping_mul(stride) >> 2;
+    // predicated tiling (+0x2A38 bit 1) needs nothing extra: like the native DrawIndexedVertices, the
+    // HLE_DRAW NOP is unpredicated and the command processor runs it in every tile's pass; the
+    // game's tiling list (+0x32A8) only gets entries for its own packets
+    if count == 0 || count > 0xFFFF || dwords == 0 {
+        return None;
+    }
+    let (vs, ps) = shader_microcode(mem, dev)?;
+    let cur = mem.read32(dev + DEVICE_CURSOR);
+    if cur == 0 || cur > mem.read32(dev + DEVICE_CURSOR_LIMIT) {
+        return None; // the game's call makes room first
+    }
+    let bytes = dwords << 2;
+    let (start, end) = vertex_space(mem, dev, bytes)?;
+    let mut guard = crate::hle_gfx::NATIVE.lock().unwrap();
+    let native = guard.get_or_insert_with(Default::default);
+    // stream 0's stride (dwords) in the device for the shader commit's vfetch cache, as the call does
+    let saved = mem.read8(dev + 0x2FE0);
+    let m10_hi = mem.read32(dev + 0x10);
+    let sd = (stride >> 2) as u8;
+    mem.write8(dev + 0x2FE0, sd);
+    if sd != mem.read8(dev + 0x2D20) {
+        let m10 = mem.read32(dev + 0x10);
+        mem.write32(dev + 0x10, m10 | 1 << (51 - 32));
+    }
+    if let Err(reason) = commit_shaders(mem, dev) {
+        mem.write8(dev + 0x2FE0, saved);
+        mem.write32(dev + 0x10, m10_hi); // the stride's dirty bit too: a decline writes nothing
+        native.counts[reason] += 1;
+        native.reload = true;
+        return None;
+    }
+    // the allocation (0x823357c0, 0x823359c8's bookkeeping)
+    mem.write32(dev + 0x34B8, end);
+    let used = mem.read32(dev + 0x34C8).wrapping_add(bytes);
+    mem.write32(dev + 0x34C8, used);
+    if mem.read32(dev + 0x34CC) < used && mem.read32(dev + 0x3290) == 0 {
+        mem.write32(dev + DEVICE_CURSOR_LIMIT, cur);
+        mem.write32(dev + 0x2C, cur.wrapping_add(0xA0));
+        if mem.read32(dev + 0x34C0) != mem.read32(dev + 0x34AC) {
+            let w = mem.read32(dev + 0x34B0);
+            mem.write32(dev + 0x34B8, w);
+        }
+    }
+    native.model.flush(mem, dev, true, Some(0));
+    let fetch = ((start >> 20).wrapping_add(0x200) & 0x1000).wrapping_add(start & 0x1FFF_FFFF) | 3;
+    native.model.set_run(0x48BA, &[1, 0, 1, 0, fetch, bytes & 0x3FF_FFFC | 0x1000_0002]);
+    native.model.set_run(0x5000, &[0, 0, 0]);
+    let empty = native.draws.buffers();
+    let (runs, vals) = native.model.take_changes(empty);
+    for k in 0..5 {
+        mem.write32(dev + 8 * k, 0);
+        mem.write32(dev + 8 * k + 4, 0);
+    }
+    for (k, reg) in [0x2180, 0x2181, 0x2182].into_iter().enumerate() {
+        mem.write32(dev + 0x28A0 + 4 * k as u32, native.model.regs[reg]);
+    }
+    mem.write8(dev + 0x2FE0, saved);
+    // slot 31 is the call's own: the next draw sends the device's again (+0x10 bit 12)
+    let m14 = mem.read32(dev + 0x14);
+    mem.write32(dev + 0x14, m14 | 0x1000);
+    let init = count << 16 | prim | 0x80;
+    let (frame, reload) = (native.frame, std::mem::replace(&mut native.reload, false));
+    let id = native.draws.push(crate::hle_gfx::HleDraw { runs, vals, vs, ps, init, index_base: 0, index_size: 0, frame, reload, resolve: None });
+    native.counts[0] += 1;
+    drop(guard);
+    let written = hle_packet_mem(mem, dev, &[HLE_DRAW, id]);
+    debug_assert!(written, "room was checked");
+    let last = mem.read32(dev + DEVICE_CURSOR);
+    mem.write32(dev + 0x3314, last);
+    mem.write32(dev + 0x3318, start);
+    mem.write32(dev + 0x3320, dwords);
+    Some(start)
+}
+
+static BEGIN_VERTICES_GAME: std::sync::OnceLock<guest::rec::FuncFn> = std::sync::OnceLock::new();
+
+/// The native BeginVertices as a block-table entry, the game's behind it for what it declines.
+pub fn begin_vertices_block_for(game: guest::rec::FuncFn) -> guest::rec::FuncFn {
+    let _ = BEGIN_VERTICES_GAME.set(game);
+    begin_vertices_block
+}
+
+fn begin_vertices_block(c: &mut guest::cpu::Cpu, m: &mut guest::mem::Memory, pc: u32, b: &mut i64) -> Result<u32, guest::cpu::Stop> {
+    if pc == D3D_BEGIN_VERTICES {
+        let native = begin_vertices_native(c, m);
+        {
+            // LMA_HLE_LOG=1: how many ran natively and how many went to the game (every 4096 calls)
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static COUNTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+            static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            COUNTS[native.is_none() as usize].fetch_add(1, Relaxed);
+            let (n, d) = (COUNTS[0].load(Relaxed), COUNTS[1].load(Relaxed));
+            if *LOG.get_or_init(|| std::env::var("LMA_HLE_LOG").as_deref() == Ok("1")) && (n + d) % 4096 == 0 {
+                eprintln!("LMA_HLE_LOG: native BeginVertices {n}, to the game {d}");
+            }
+        }
+        if let Some(start) = native {
+            c.gpr[3] = start as u64;
+            *b -= 1;
+            return Ok(c.lr as u32 & !3);
+        }
+    }
+    BEGIN_VERTICES_GAME.get().expect("installed through begin_vertices_block_for")(c, m, pc, b)
+}
+
+/// LMA_HLE_RESOLVE (#171 M1b step 2, off until its check is clean): `1` answers plain Resolves
+/// natively (no clear, no predicated tiling, level 0: half the night match's), `check` runs native
+/// and game on each and compares what both write; other Resolves keep M1a's marker.
+pub fn resolve_mode() -> Option<&'static str> {
+    static MODE: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LMA_HLE_RESOLVE").as_deref() {
+        Ok("1") => Some("1"),
+        Ok("check") => Some("check"),
+        _ => None,
+    })
+}
+
+/// Predicated tiling as the runtime's Resolve tests it: +0x2a38 bit 4, or bit 5 with every bound
+/// target (+0x2f88..0x2f98) the tiling set's (+0x30a4..0x30b4) or none.
+fn resolve_tiling(mem: &mut crate::mem::Memory, dev: u32) -> bool {
+    let f = mem.read8(dev + 0x2A38);
+    f & 0x10 != 0
+        || f & 0x20 != 0
+            && (0..5).all(|k| {
+                let bound = mem.read32(dev + 0x2F88 + 4 * k);
+                bound == 0 || bound == mem.read32(dev + 0x30A4 + 4 * k)
+            })
+}
+
+/// The device and texture words a native Resolve writes (`resolve_native`), for its check: the
+/// five dirty masks, the copy registers' shadow, +0x2a3a, and the texture's fence words.
+fn resolve_words(dev: u32, tex: u32) -> Vec<u32> {
+    let mut a: Vec<u32> = (0..10).map(|k| dev + 4 * k).collect();
+    a.extend([dev + 0x2998, dev + 0x299C, dev + 0x29A0, dev + 0x29A4, dev + 0x2A38, tex + 8, tex + 0xC]);
+    a
+}
+
+/// A plain Resolve answered on the host (#171 M1b step 2): the runtime's partial state flush (the
+/// model's), its copy registers in the shadow, the state its copy draw clobbers re-dirtied, the
+/// texture's fence, and one record (`HleDraw::resolve`) that the command processor copies from.
+/// false (nothing written) for what it leaves to the game: clears, tiling, mip levels or slices,
+/// stacked textures, a texture the runtime would queue for a deferred free, no room. `emit`: also
+/// write the record and its marker (the check runs it without).
+fn resolve_native(c: &guest::cpu::Cpu, mem: &mut crate::mem::Memory, emit: bool) -> bool {
+    let r = |i: usize| c.gpr[i] as u32;
+    let (dev, flags, rect, tex, point) = (r(3), r(4), r(5), r(6), r(7));
+    if flags & 0x300 != 0 || r(8) | r(9) != 0 || tex == 0 || resolve_tiling(mem, dev) {
+        return false;
+    }
+    let fetch: [u32; 6] = std::array::from_fn(|i| mem.read32(tex + TEXTURE_FETCH + 4 * i as u32));
+    if fetch[5] & 0x600 == 0x400 {
+        return false; // stacked: +0x29c4 too
+    }
+    let fence = mem.read32(dev + 0x2A1C);
+    if fence == 0 && mem.read32(dev + 0x2A20) & mem.read32(tex) != 0 {
+        return false; // the runtime puts it on its pending-fence list
+    }
+    let cur = mem.read32(dev + DEVICE_CURSOR);
+    if emit && (cur == 0 || cur > mem.read32(dev + DEVICE_CURSOR_LIMIT)) {
+        return false;
+    }
+    let Some(copy) = resolve_copy(mem, dev, flags, rect, tex, point, 0, 0) else { return false };
+    // the copy draw's rectangle: D3D's source rect (or the whole texture), right and bottom rounded
+    // up to 8 as the runtime's quad
+    let border = (fetch[3] >> 30 & 2) + 1;
+    let (w, h) = ((fetch[2] & 0x1FFF) + border, (fetch[2] >> 13 & 0x1FFF) + border);
+    let [x0, y0, x1, y1] = if rect == 0 { [0, 0, w, h] } else { std::array::from_fn(|k| mem.read32(rect + 4 * k as u32)) };
+    let quad = [x0 as i32, y0 as i32, ((x1 + 7) & !7) as i32, ((y1 + 7) & !7) as i32];
+    let mut guard = crate::hle_gfx::NATIVE.lock().unwrap();
+    let native = guard.get_or_insert_with(Default::default);
+    // the partial flush the runtime runs before its copy (state groups only)
+    native.model.flush(mem, dev, false, None);
+    let empty = native.draws.buffers();
+    let (runs, vals) = native.model.take_changes(empty);
+    if !emit {
+        native.model.clear_changes();
+    }
+    // the dirty masks as the runtime's Resolve leaves them: the state groups it sent cleared, then
+    // what its copy draw clobbers marked again (0x82340218 and its tail)
+    let mask = |mem: &mut crate::mem::Memory, k: u32| (mem.read32(dev + 8 * k) as u64) << 32 | mem.read32(dev + 8 * k + 4) as u64;
+    let set = |mem: &mut crate::mem::Memory, k: u32, v: u64| {
+        mem.write32(dev + 8 * k, (v >> 32) as u32);
+        mem.write32(dev + 8 * k + 4, v as u32);
+    };
+    let m10 = mask(mem, 2) & !(0xFFF | 0x1F << 44) | 0x0009_8800_0000_0908 | 0xE0;
+    let m18 = mask(mem, 3) & !(0x7F_FFFC | 0x7F_FF80_0000 | 0xFFF_FF80_0000_0000) | 0x60_0000 | 0x200_0000;
+    let m20 = mask(mem, 4) & !0x3F_FFFF_FFFF | 0x8_0000;
+    set(mem, 2, m10);
+    set(mem, 3, m18);
+    set(mem, 4, m20);
+    // the copy registers' shadow: control and info back to 0, base and pitch kept
+    mem.write32(dev + 0x2998, 0);
+    mem.write32(dev + 0x299C, copy[1]);
+    mem.write32(dev + 0x29A0, copy[2]);
+    mem.write32(dev + 0x29A4, 0);
+    let f = mem.read8(dev + 0x2A3A);
+    mem.write8(dev + 0x2A3A, f & !8);
+    mem.write32(tex + 8, fence);
+    if fence != 0 {
+        mem.write32(tex + 0xC, fence);
+    }
+    if emit {
+        let frame = native.frame;
+        let resolve = Some(([copy[0], copy[1], copy[2], copy[3]], quad));
+        let id = native.draws.push(crate::hle_gfx::HleDraw { runs, vals, frame, resolve, ..Default::default() });
+        drop(guard);
+        let written = hle_packet_mem(mem, dev, &[HLE_DRAW, id]);
+        debug_assert!(written, "room was checked");
+    }
+    true
+}
+
+static RESOLVE_GAME: std::sync::OnceLock<guest::rec::FuncFn> = std::sync::OnceLock::new();
+/// LMA_HLE_RESOLVE=check: [calls compared, mismatches, unseen (the game's call didn't return to
+/// its caller in this slice), natively answerable].
+pub static RESOLVE_CHECK: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The Resolve as a block-table entry (`Machine::install_blocks`, LMA_HLE_RESOLVE).
+pub fn resolve_block_for(game: guest::rec::FuncFn) -> guest::rec::FuncFn {
+    let _ = RESOLVE_GAME.set(game);
+    resolve_block
+}
+
+fn resolve_block(c: &mut guest::cpu::Cpu, m: &mut guest::mem::Memory, pc: u32, b: &mut i64) -> Result<u32, guest::cpu::Stop> {
+    let game = RESOLVE_GAME.get().expect("installed through resolve_block_for");
+    if pc != D3D_RESOLVE {
+        return game(c, m, pc, b);
+    }
+    let (dev, tex) = (c.gpr[3] as u32, c.gpr[6] as u32);
+    if resolve_mode() == Some("check") {
+        let words = resolve_words(dev, tex);
+        let before: Vec<u32> = words.iter().map(|&a| m.read32(a)).collect();
+        let model = crate::hle_gfx::NATIVE.lock().unwrap().as_ref().map(|n| n.model.regs.clone());
+        let answered = resolve_native(c, m, false);
+        let native: Vec<u32> = words.iter().map(|&a| m.read32(a)).collect();
+        for (&a, &v) in words.iter().zip(&before) {
+            m.write32(a, v);
+        }
+        if let (Some(regs), Some(n)) = (model, crate::hle_gfx::NATIVE.lock().unwrap().as_mut()) {
+            n.model.regs = regs; // the dry run's flush moved the model; the game's call flushes for real
+        }
+        resolve_mark(m, dev, tex);
+        let lr = c.lr as u32 & !3;
+        let r = game(c, m, pc, b);
+        if !answered {
+            return r;
+        }
+        RESOLVE_CHECK[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !matches!(r, Ok(next) if next == lr) {
+            RESOLVE_CHECK[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return r;
+        }
+        let calls = RESOLVE_CHECK[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if calls % 500 == 0 {
+            let k = |i: usize| RESOLVE_CHECK[i].load(std::sync::atomic::Ordering::Relaxed);
+            eprintln!("LMA_HLE_RESOLVE check: {calls} plain Resolves compared, {} differ, {} unseen", k(1), k(2));
+        }
+        let game_words: Vec<u32> = words.iter().map(|&a| m.read32(a)).collect();
+        if game_words != native {
+            let n = RESOLVE_CHECK[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 8 {
+                let diff: Vec<String> = words.iter().zip(game_words.iter().zip(&native)).filter(|(_, (g, n))| g != n).map(|(a, (g, n))| format!("{:#x}: game {g:#010x} native {n:#010x}", a.wrapping_sub(dev))).collect();
+                eprintln!("LMA_HLE_RESOLVE check: call from {lr:#010x} differs at {}", diff.join(", "));
+            }
+        }
+        return r;
+    }
+    // the destination's marker first, on both paths: a native copy's destination stays on the GPU
+    // as the game's does (it landed in guest memory without one, #731); one the native path then
+    // declines isn't marked twice (resolve_dest keeps each range once)
+    resolve_mark(m, dev, tex);
+    if resolve_native(c, m, true) {
+        // the native count shares the check's "answerable" slot (the modes never run together)
+        let n = RESOLVE_CHECK[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n % 600 == 0 && crate::hle_gfx::NATIVE.lock().unwrap().as_ref().is_some_and(|n| n.log) {
+            eprintln!("LMA_HLE_LOG: native Resolves {n}, to the game (clears, tiled) {}", HLE_RESOLVES[0].load(std::sync::atomic::Ordering::Relaxed).saturating_sub(n));
+        }
+        *b -= 1;
+        return Ok(c.lr as u32 & !3);
+    }
+    game(c, m, pc, b)
+}
+
+/// D3D's SetTexture (#171 M2): `set(device, sampler, texture, dirty mask)`, 8,500 calls a frame from
+/// the material binder. It copies the texture header's fetch constant into the sampler's slot
+/// (merging the bits the slot keeps), ORs the mask into the dirty bits at +0x10, sets the slot's
+/// texture pointer (+0x2ff0 + 4 x sampler) and stamps the replaced texture's fence (+8) with the
+/// device's (+0x2a1c).
+pub const D3D_SET_TEXTURE: u32 = 0x8233_8D08;
+
+/// The guest physical address form the runtime stores in fetch constants (4 KB-page views 0x1000 up).
+fn fetch_addr(v: u32, mask: u32) -> u32 {
+    (((v >> 20) + 0x200) & 0x1000).wrapping_add(v & mask)
+}
+
+/// SetTexture natively: false (nothing written) for the one case it leaves to the game, a replaced
+/// texture while the device's fence is 0 (the runtime queues it for a deferred free then).
+fn set_texture_native(c: &guest::cpu::Cpu, m: &mut crate::mem::Memory) -> bool {
+    set_texture(m, c.gpr[3] as u32, c.gpr[4] as u32, c.gpr[5] as u32, c.gpr[6])
+}
+
+/// `set_texture_native` from its arguments (device, sampler, texture, dirty mask), for native
+/// callers (the effect-state commit, `hle_commit`).
+pub(crate) fn set_texture(m: &mut crate::mem::Memory, dev: u32, i: u32, tex: u32, mask: u64) -> bool {
+    let slot = dev.wrapping_add(i.wrapping_add(0xBFC).wrapping_mul(4));
+    let old = m.read32(slot);
+    let fence = m.read32(dev + 0x2A1C);
+    if old != 0 && fence == 0 {
+        return false;
+    }
+    if tex != 0 {
+        let f = dev.wrapping_add(0x400).wrapping_add(i.wrapping_mul(24));
+        let t = |m: &mut crate::mem::Memory, k: u32| m.read32(tex + 0x1C + 4 * k);
+        let (w0, w1, w2, w3, w4, w5) = (t(m, 0), t(m, 1), t(m, 2), t(m, 3), t(m, 4), t(m, 5));
+        let (f0, f1, f3, f4, f5) = (m.read32(f), m.read32(f + 4), m.read32(f + 12), m.read32(f + 16), m.read32(f + 20));
+        // the mip range clamped by the device's per-sampler limits
+        let min_mip = ((w4 >> 2) & 0xF).max(m.read8(dev.wrapping_add(i).wrapping_add(0x2D9E)) as u32);
+        let max_mip = ((w4 >> 6) & 0xF).min(m.read8(dev.wrapping_add(i).wrapping_add(0x2DB8)) as u32);
+        let w4n = (w4 & 0x3FC | f4 & 0xFFFF_FC03) & !0x3FC | (min_mip << 2) & 0x3C | (max_mip << 6) & 0x3C0;
+        m.write32(f, w0 & !0x3F_FC00 | f0 & 0x3F_FC00);
+        m.write32(f + 4, fetch_addr(w1, 0x1FFF_FFFF) & !0x800 | f1 & 0x800);
+        m.write32(f + 8, w2);
+        m.write32(f + 12, w3 & !0x7FF8_0000 | f3 & 0x7FF8_0000);
+        m.write32(f + 16, w4n);
+        m.write32(f + 20, fetch_addr(w5, 0x1FFF_FE00) & !0x1FF | f5 & 0x1FF);
+        let dirty = (m.read32(dev + 0x10) as u64) << 32 | m.read32(dev + 0x14) as u64 | mask;
+        m.write32(dev + 0x10, (dirty >> 32) as u32);
+        m.write32(dev + 0x14, dirty as u32);
+    }
+    m.write32(slot, tex);
+    if old != 0 {
+        m.write32(old + 8, fence);
+    }
+    true
+}
+
+static SET_TEXTURE_GAME: std::sync::OnceLock<guest::rec::FuncFn> = std::sync::OnceLock::new();
+/// LMA_HLE_SETTEX=check: [calls compared, mismatches, unseen (the game's call stopped before
+/// returning: the slice budget ran out, so its writes aren't all done yet)].
+pub static SET_TEXTURE_CHECK: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// LMA_HLE_SETTEX=1 (or LMA_HLE_D3D=2, unless LMA_HLE_SETTEX=0): SetTexture natively; =check runs
+/// both and compares every word either writes (the game's result is kept).
+pub fn set_texture_mode() -> Option<&'static str> {
+    static MODE: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LMA_HLE_SETTEX").as_deref() {
+        Ok("check") => Some("check"),
+        Ok("1") => Some("1"),
+        Ok("0") => None,
+        _ if native_draws_on() => Some("1"),
+        _ => None,
+    })
+}
+
+pub fn set_texture_block_for(game: guest::rec::FuncFn) -> guest::rec::FuncFn {
+    let _ = SET_TEXTURE_GAME.set(game);
+    set_texture_block
+}
+
+fn set_texture_block(c: &mut guest::cpu::Cpu, m: &mut guest::mem::Memory, pc: u32, b: &mut i64) -> Result<u32, guest::cpu::Stop> {
+    let game = SET_TEXTURE_GAME.get().expect("installed through set_texture_block_for");
+    // only a call: a block is also entered mid-function, where a slice that ran out of budget resumes
+    if pc != D3D_SET_TEXTURE {
+        return game(c, m, pc, b);
+    }
+    if set_texture_mode() == Some("check") {
+        // the words either version writes: the slot's fetch constant, the dirty mask, the slot, the old fence
+        let (dev, i) = (c.gpr[3] as u32, c.gpr[4] as u32);
+        let slot = dev.wrapping_add(i.wrapping_add(0xBFC).wrapping_mul(4));
+        let old = m.read32(slot);
+        let f = dev.wrapping_add(0x400).wrapping_add(i.wrapping_mul(24));
+        let mut addrs: Vec<u32> = (0..6).map(|k| f + 4 * k).chain([dev + 0x10, dev + 0x14, slot]).collect();
+        if old != 0 {
+            addrs.push(old + 8);
+        }
+        let before: Vec<u32> = addrs.iter().map(|&a| m.read32(a)).collect();
+        let native = set_texture_native(c, m).then(|| addrs.iter().map(|&a| m.read32(a)).collect::<Vec<u32>>());
+        for (&a, &v) in addrs.iter().zip(&before) {
+            m.write32(a, v);
+        }
+        let lr = c.lr as u32 & !3;
+        let r = game(c, m, pc, b);
+        if native.is_some() && !matches!(r, Ok(next) if next == lr) {
+            SET_TEXTURE_CHECK[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return r;
+        }
+        if let Some(native) = native {
+            let n = SET_TEXTURE_CHECK[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let game_words: Vec<u32> = addrs.iter().map(|&a| m.read32(a)).collect();
+            if game_words != native {
+                let k = SET_TEXTURE_CHECK[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if k < 8 {
+                    eprintln!("LMA_HLE_SETTEX: mismatch at call {n}: game {game_words:08x?} native {native:08x?}");
+                }
+            }
+            if n % (1 << 18) == 0 {
+                let k = |i: usize| SET_TEXTURE_CHECK[i].load(std::sync::atomic::Ordering::Relaxed);
+                eprintln!("LMA_HLE_SETTEX: {} calls compared, {} mismatches, {} unseen (stopped before returning)", n + 1, k(1), k(2));
+            }
+        }
+        return r;
+    }
+    if set_texture_native(c, m) {
+        *b -= 1;
+        return Ok(c.lr as u32 & !3);
+    }
+    game(c, m, pc, b)
+}
+
+/// D3D's SetSamplerState for MINFILTER and MAGFILTER (#171 M2): `set(device, sampler, value)`, 8,600
+/// calls a frame each. Both merge the filter into the sampler's fetch constant words 3 and 4 (+12,
+/// +16 of the slot at +0x400 + 24 x sampler), through a table by the sampler's address mode (device
+/// byte +0x2d84 + sampler, table 0x8202dee8) and the anisotropy byte (+0x2dd2 + sampler), and OR the
+/// slot's dirty bit (1 << 63 >> (sampler + 20)) into +0x10. They differ only in these constants:
+/// (the bit of word 4 that gates the table, the bit the value's bit 0 sets in word 4, the table
+/// value's shift, the word-3 rotation and its first field).
+struct FilterSetter {
+    gate_bit: u32,
+    word4_bit: u32,
+    table_shift: u32,
+    rot: u32,
+    field: u32,
+}
+
+pub const D3D_SET_MINFILTER: u32 = 0x8233_C690;
+pub const D3D_SET_MAGFILTER: u32 = 0x8233_C818;
+const MINFILTER: FilterSetter = FilterSetter { gate_bit: 10, word4_bit: 11, table_shift: 4, rot: 21, field: 0x60_0000 };
+const MAGFILTER: FilterSetter = FilterSetter { gate_bit: 11, word4_bit: 10, table_shift: 6, rot: 19, field: 0x18_0000 };
+
+fn set_filter_native(k: &FilterSetter, c: &guest::cpu::Cpu, m: &mut crate::mem::Memory) {
+    set_filter_at(k, m, c.gpr[3] as u32, c.gpr[4] as u32, c.gpr[5] as u32);
+}
+
+/// SetSamplerState MINFILTER (`min`) or MAGFILTER natively: `(device, sampler, value)`.
+pub fn set_filter(min: bool, m: &mut crate::mem::Memory, dev: u32, i: u32, v: u32) {
+    set_filter_at(if min { &MINFILTER } else { &MAGFILTER }, m, dev, i, v);
+}
+
+fn set_filter_at(k: &FilterSetter, m: &mut crate::mem::Memory, dev: u32, i: u32, v: u32) {
+    let f = dev.wrapping_add(0x400).wrapping_add(i.wrapping_mul(24));
+    let v2 = v >> 2;
+    let mode = m.read8(dev.wrapping_add(i).wrapping_add(0x2D84)) as u32;
+    let table = m.read32(0x8202_DEE8u32.wrapping_add(mode << 2));
+    let (w3, w4) = (m.read32(f + 12), m.read32(f + 16));
+    // word 4: the value's bit 0 (of v >> 2) into word4_bit
+    let w4a = w4 & !(1 << k.word4_bit) | (v2 << k.word4_bit) & (1 << k.word4_bit);
+    // the table value counts only when word 4's gate bit or v >> 2 is non-zero
+    let gate = ((w4 >> k.gate_bit) & 1 | v2).wrapping_sub(1);
+    let t = (table & !gate) << k.table_shift;
+    let x = t | v2 | v;
+    let w3n = w3 & !k.field & !0x0E00_0000 | x.rotate_left(k.rot) & (k.field | 0x0E00_0000);
+    // word 4's low bits: word 3's fields 13..23 and 0..12 (rotated), limited by the anisotropy byte
+    let r10 = w3n & !0x7FFFF | w3n.rotate_left(31) & 0x7FFFF;
+    let r10 = r10 & !0x7FF0_0000 | w3n.rotate_left(31) & 0x7FF0_0000;
+    let aniso = m.read8(dev.wrapping_add(i).wrapping_add(0x2DD2)) as u32;
+    let lim = (aniso >> 2).wrapping_sub(1);
+    let low = (r10.rotate_left(13) & 0xFFF & lim).wrapping_add(aniso & !lim);
+    let w4n = low & 3 | w4a & 0xFFFF_FFFC;
+    m.write32(f + 12, w3n);
+    m.write32(f + 16, w4n);
+    // srd: the shift is 7 bits; 64 and more give 0
+    let sh = i.wrapping_add(20) & 0x7F;
+    let bit = if sh < 64 { (1u64 << 63) >> sh } else { 0 };
+    let dirty = (m.read32(dev + 0x10) as u64) << 32 | m.read32(dev + 0x14) as u64 | bit;
+    m.write32(dev + 0x10, (dirty >> 32) as u32);
+    m.write32(dev + 0x14, dirty as u32);
+}
+
+static FILTER_GAME: [std::sync::OnceLock<guest::rec::FuncFn>; 2] = [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
+/// LMA_HLE_SETTEX=check also covers these: [calls compared, mismatches, unseen].
+pub static FILTER_CHECK: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The MIN/MAG filter setters as block-table entries (with SetTexture's switch, `set_texture_mode`).
+pub fn filter_block_for(addr: u32, game: guest::rec::FuncFn) -> guest::rec::FuncFn {
+    if addr == D3D_SET_MINFILTER {
+        let _ = FILTER_GAME[0].set(game);
+        min_filter_block
+    } else {
+        let _ = FILTER_GAME[1].set(game);
+        mag_filter_block
+    }
+}
+
+fn min_filter_block(c: &mut guest::cpu::Cpu, m: &mut guest::mem::Memory, pc: u32, b: &mut i64) -> Result<u32, guest::cpu::Stop> {
+    filter_block(0, D3D_SET_MINFILTER, &MINFILTER, c, m, pc, b)
+}
+
+fn mag_filter_block(c: &mut guest::cpu::Cpu, m: &mut guest::mem::Memory, pc: u32, b: &mut i64) -> Result<u32, guest::cpu::Stop> {
+    filter_block(1, D3D_SET_MAGFILTER, &MAGFILTER, c, m, pc, b)
+}
+
+fn filter_block(n: usize, entry: u32, k: &FilterSetter, c: &mut guest::cpu::Cpu, m: &mut guest::mem::Memory, pc: u32, b: &mut i64) -> Result<u32, guest::cpu::Stop> {
+    let game = FILTER_GAME[n].get().expect("installed through filter_block_for");
+    if pc != entry {
+        return game(c, m, pc, b);
+    }
+    if set_texture_mode() == Some("check") {
+        let (dev, i) = (c.gpr[3] as u32, c.gpr[4] as u32);
+        let f = dev.wrapping_add(0x400).wrapping_add(i.wrapping_mul(24));
+        let addrs = [f + 12, f + 16, dev + 0x10, dev + 0x14];
+        let before: Vec<u32> = addrs.iter().map(|&a| m.read32(a)).collect();
+        set_filter_native(k, c, m);
+        let native: Vec<u32> = addrs.iter().map(|&a| m.read32(a)).collect();
+        for (&a, &v) in addrs.iter().zip(&before) {
+            m.write32(a, v);
+        }
+        let lr = c.lr as u32 & !3;
+        let r = game(c, m, pc, b);
+        if !matches!(r, Ok(next) if next == lr) {
+            FILTER_CHECK[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return r;
+        }
+        let calls = FILTER_CHECK[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let game_words: Vec<u32> = addrs.iter().map(|&a| m.read32(a)).collect();
+        // LMA_HLE_FILTER_VECTORS=1: a few calls as test vectors (inputs: sampler, value, words 3/4,
+        // mode and anisotropy bytes, the table word; outputs: words 3/4 and the dirty mask)
+        if std::env::var_os("LMA_HLE_FILTER_VECTORS").is_some() && calls % 50_000 == 7 {
+            let mode = m.read8(dev.wrapping_add(i).wrapping_add(0x2D84));
+            let aniso = m.read8(dev.wrapping_add(i).wrapping_add(0x2DD2));
+            let table = m.read32(0x8202_DEE8u32.wrapping_add((mode as u32) << 2));
+            eprintln!("LMA_HLE_FILTER_VECTOR {} i={i} v={:#x} w3={:#010x} w4={:#010x} mode={mode} aniso={aniso} table={table:#010x} dirty={:#010x}{:08x} -> w3={:#010x} w4={:#010x} dirty={:#010x}{:08x}", ["min", "mag"][n], c.gpr[5] as u32, before[0], before[1], before[2], before[3], game_words[0], game_words[1], game_words[2], game_words[3]);
+        }
+        if game_words != native && FILTER_CHECK[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+            eprintln!("LMA_HLE_FILTER: mismatch ({}) at call {calls}: game {game_words:08x?} native {native:08x?} (value {:#x})", ["min", "mag"][n], c.gpr[5]);
+        }
+        if calls % (1 << 18) == 0 {
+            let q = |i: usize| FILTER_CHECK[i].load(std::sync::atomic::Ordering::Relaxed);
+            eprintln!("LMA_HLE_FILTER: {} calls compared, {} mismatches, {} unseen", calls + 1, q(1), q(2));
+        }
+        return r;
+    }
+    set_filter_native(k, c, m);
+    *b -= 1;
+    Ok(c.lr as u32 & !3)
+}
+
+/// LMA_HLE_D3D (#171): unset means 2 (native DrawIndexedVertices, SetTexture and the MIN/MAG
+/// filters, hooked resolves kept on the GPU); 0 turns every D3D hook off (the runtime's own path);
+/// 1 (resolves only) and check as before. Read once.
+pub fn hle_mode() -> &'static str {
+    static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    MODE.get_or_init(|| hle_mode_of(std::env::var("LMA_HLE_D3D").ok().as_deref()).to_string())
+}
+
+/// `hle_mode` from the variable's value: unset or empty is 2.
+fn hle_mode_of(v: Option<&str>) -> &str {
+    match v {
+        Some(v) if !v.is_empty() => v,
+        _ => "2",
+    }
+}
+
+/// LMA_HLE_D3D=2 (#171 M2, the default): the native DrawIndexedVertices replaces the game's in the block table.
+pub fn native_draws_on() -> bool {
+    hle_mode() == "2"
+}
+
+/// A D3D call that writes GPU state itself, in check mode (#171 M2): where its packets start, so
+/// the check can name it as a register's writer; Clear and 0x8233df48 also run the state groups'
+/// flush first. Then the call runs as usual.
+fn mark_state_writer(m: &mut Machine) -> bool {
+    let (pc, dev) = (m.cpu.pc, m.cpu.gpr[3] as u32);
+    let at = packets_at(m, dev);
+    let c = m.gpu.hle_check.get_or_insert_with(Default::default);
+    if D3D_PARTIAL_FLUSH.contains(&pc) {
+        c.model.flush(&mut m.mem, dev, false, None);
+    }
+    c.mark(at, pc);
+    observe(m)
+}
+
 /// Counts the call (`Machine::hook_calls`) and declines.
 fn observe(m: &mut Machine) -> bool {
     let pc = m.cpu.pc;
@@ -2170,6 +3202,15 @@ fn observe(m: &mut Machine) -> bool {
 #[cfg(test)]
 mod mod_hook_tests {
     use super::*;
+
+    #[test]
+    fn hle_d3d_is_native_by_default_and_0_turns_it_off() {
+        assert_eq!(hle_mode_of(None), "2");
+        assert_eq!(hle_mode_of(Some("")), "2");
+        for v in ["0", "1", "2", "check"] {
+            assert_eq!(hle_mode_of(Some(v)), v);
+        }
+    }
 
     /// The tests that fill `RESERVES` (a global) run one at a time: the test threads raced on it
     /// (21 Oct, CI: the lookup test found no reserve while the getter test had just cleared it).
@@ -3523,4 +4564,336 @@ fn formation_diagram_slot(c: &mut guest::cpu::Cpu, m: &mut guest::mem::Memory, p
     let r = call_to_the_end(c, m, pc, b, game);
     m.write8(record + 0x37, flag);
     r
+}
+
+/// The HLE D3D hooks (#171) on a real Machine: what they write into the command buffer.
+#[cfg(test)]
+mod hle_tests {
+    use super::*;
+
+    const DEVICE: u32 = 0x4000_0000;
+    const TEXTURE: u32 = 0x4002_0000;
+
+    fn machine() -> Machine {
+        let x = xex::Xex { module_flags: 0, entry_point: 0x8200_0000, image_base: 0x8200_0000, image: vec![0; 0x1000], libraries: vec![], used_devkit_key: false, resources: vec![] };
+        let dir = std::env::temp_dir();
+        Machine::new(&x, &dir, &dir)
+    }
+
+    /// A 1280x720 tiled k_8_8_8_8 texture at 0x1a000000: its fetch constant in the header.
+    fn texture(m: &mut Machine) {
+        let fetch = [1 << 31 | 40 << 22, 0x1A00_0000 | 6, 1279 | 719 << 13, 0, 0, 0];
+        for (i, w) in fetch.iter().enumerate() {
+            m.mem.write32(TEXTURE + TEXTURE_FETCH + 4 * i as u32, *w);
+        }
+    }
+
+    /// A resolve into a texture leaves a NOP packet naming the texture's memory at the cursor,
+    /// moves the cursor past it and lets the runtime's Resolve run; with the cursor past the
+    /// limit, or no texture, it writes nothing.
+    #[test]
+    fn resolve_marks_its_destination_in_the_command_buffer() {
+        let mut m = machine();
+        texture(&mut m);
+        let cur = 0x4001_0000;
+        m.mem.write32(DEVICE + DEVICE_CURSOR, cur);
+        m.mem.write32(DEVICE + DEVICE_CURSOR_LIMIT, cur + 0x1000);
+        (m.cpu.gpr[3], m.cpu.gpr[6]) = (DEVICE as u64, TEXTURE as u64);
+        assert!(!d3d_resolve(&mut m), "the runtime's Resolve still runs");
+        let words: Vec<u32> = (1..=5).map(|i| m.mem.read32(cur + 4 * i)).collect();
+        let lo = crate::gpu::phys(0x1A00_0000); // guest physical, in the 0xa0000000 window
+        let hi = lo + 1280 * 736 * 4;
+        assert_eq!(words, [0xC003_1000, HLE_MAGIC, HLE_RESOLVE_DEST, lo, hi]);
+        assert_eq!(m.mem.read32(DEVICE + DEVICE_CURSOR), cur + 20);
+        assert_eq!(m.hook_calls[&D3D_RESOLVE], 1);
+
+        let cur = cur + 0x2000; // past the limit: the runtime makes room first, so no packet
+        m.mem.write32(DEVICE + DEVICE_CURSOR, cur);
+        assert!(!d3d_resolve(&mut m));
+        assert_eq!((m.mem.read32(cur + 4), m.mem.read32(DEVICE + DEVICE_CURSOR)), (0, cur));
+        m.cpu.gpr[6] = 0; // no destination texture
+        m.mem.write32(DEVICE + DEVICE_CURSOR, cur - 0x2000);
+        assert!(!d3d_resolve(&mut m));
+        assert_eq!(m.mem.read32(DEVICE + DEVICE_CURSOR), cur - 0x2000);
+    }
+
+    /// Native SetTexture: the header's fetch constant merged into the slot (the bits the slot keeps,
+    /// the addresses' 4 KB-view form, the mip range clamped by the device's limits), the dirty mask,
+    /// the slot pointer and the replaced texture's fence; with the device's fence 0 and a texture to
+    /// replace it writes nothing (the game queues a deferred free then).
+    #[test]
+    fn set_texture_writes_what_the_runtime_writes() {
+        let mut m = machine();
+        let (dev, tex, old) = (DEVICE, TEXTURE, 0x4003_0000u32);
+        let i = 2u32;
+        let f = dev + 0x400 + 24 * i;
+        let slot = dev + (i + 0xBFC) * 4;
+        // addresses in a 4 KB-page view (0xe..., (v >> 20) + 0x200 carries into bit 12)
+        let header = [0xFFFF_FFFF, 0xE012_3456, 0x1111_1111, 0xFFFF_FFFF, 0x0000_03FC, 0xE0F0_0200];
+        for (k, w) in header.iter().enumerate() {
+            m.mem.write32(tex + 0x1C + 4 * k as u32, *w);
+        }
+        let slot_words = [0x0000_0000, 0x0000_0800, 0, 0, 0xFFFF_FFFF, 0x0000_01FF];
+        for (k, w) in slot_words.iter().enumerate() {
+            m.mem.write32(f + 4 * k as u32, *w);
+        }
+        m.mem.write8(dev + i + 0x2D9E, 5); // min mip at least 5 (the header says 15: kept)
+        m.mem.write8(dev + i + 0x2DB8, 3); // max mip at most 3 (the header says 15: clamped)
+        m.mem.write32(slot, old);
+        m.mem.write32(dev + 0x2A1C, 77);
+        (m.cpu.gpr[3], m.cpu.gpr[4], m.cpu.gpr[5], m.cpu.gpr[6]) = (dev as u64, i as u64, tex as u64, 0x8000_0000_0000_0001);
+        assert!(set_texture_native(&m.cpu, &mut m.mem));
+        let got: Vec<u32> = (0..6).map(|k| m.mem.read32(f + 4 * k)).collect();
+        assert_eq!(got[0], 0xFFC0_03FF, "the slot keeps bits 10-21 (0 here)");
+        assert_eq!(got[1], (0x012_3456 + 0x1000) & !0x800 | 0x800, "the 4 KB view moves the base 0x1000 up; bit 11 is the slot's");
+        assert_eq!(got[2], 0x1111_1111);
+        assert_eq!(got[3], 0x8007_FFFF, "bits 19-30 are the slot's (0 here)");
+        assert_eq!(got[4], 0xFFFF_FC03 | 15 << 2 | 3 << 6, "min mip max(15, 5), max mip min(15, 3)");
+        assert_eq!(got[5], (0x00F0_0200 + 0x1000) & !0x1FF | 0x1FF);
+        assert_eq!((m.mem.read32(dev + 0x10), m.mem.read32(dev + 0x14)), (0x8000_0000, 1), "the dirty mask ORed in");
+        assert_eq!((m.mem.read32(slot), m.mem.read32(old + 8)), (tex, 77), "the slot, and the replaced texture's fence");
+
+        m.mem.write32(slot, old);
+        m.mem.write32(dev + 0x2A1C, 0);
+        m.mem.write32(f, 0x1234);
+        assert!(!set_texture_native(&m.cpu, &mut m.mem), "fence 0 with a texture to replace: the game's");
+        assert_eq!((m.mem.read32(f), m.mem.read32(slot)), (0x1234, old), "nothing written");
+    }
+
+    /// The native MINFILTER setter on calls the game made (night match, LMA_HLE_FILTER_VECTORS):
+    /// (sampler, value, word 3, word 4) -> (word 3, word 4); the dirty mask gains the sampler's bit
+    /// (1 << 63 >> (sampler + 20)). The check mode compared 2.6 M MIN/MAG calls with the game's.
+    #[test]
+    fn min_filter_matches_the_games_calls() {
+        let mut m = machine();
+        let dev = DEVICE;
+        for (v, w3, w4, out3, out4) in [
+            (1u32, 0x0088_1690u32, 0x0000_0001u32, 0x00A8_1690u32, 0x0000_0003u32),
+            (0, 0x00A0_0D10, 0x0000_0242, 0x0080_0D10, 0x0000_0240),
+            (1, 0x00A8_0D10, 0x0000_01C3, 0x00A8_0D10, 0x0000_01C3),
+        ] {
+            let i = 0u32;
+            let f = dev + 0x400 + 24 * i;
+            m.mem.write32(f + 12, w3);
+            m.mem.write32(f + 16, w4);
+            m.mem.write8(dev + i + 0x2D84, 1); // address mode byte (table word 0 for it)
+            m.mem.write8(dev + i + 0x2DD2, 0); // no anisotropy
+            m.mem.write32(0x8202_DEE8 + 4, 0);
+            m.mem.write32(dev + 0x10, 0);
+            m.mem.write32(dev + 0x14, 0);
+            (m.cpu.gpr[3], m.cpu.gpr[4], m.cpu.gpr[5]) = (dev as u64, i as u64, v as u64);
+            set_filter_native(&MINFILTER, &m.cpu, &mut m.mem);
+            assert_eq!((m.mem.read32(f + 12), m.mem.read32(f + 16)), (out3, out4), "value {v}, words {w3:#x} {w4:#x}");
+            assert_eq!((m.mem.read32(dev + 0x10), m.mem.read32(dev + 0x14)), (0x0000_0800, 0), "sampler 0's dirty bit");
+        }
+    }
+
+    /// A device with shaders whose microcode is mapped, an empty command buffer and a vertex ring
+    /// with room: what BeginVertices needs to run natively.
+    fn begin_device(mem: &mut crate::mem::Memory) -> u32 {
+        let (dev, ps, vs, cb) = (0x4000_0000u32, 0x4100_0000u32, 0x4200_0000u32, 0x4300_0000u32);
+        mem.write32(dev + crate::hle_gfx::DEVICE_PS, ps);
+        mem.write32(dev + crate::hle_gfx::DEVICE_VS, vs);
+        mem.write32(ps + 0x18, 0x4400_0000); // PS microcode at +0x18 + *(PSb + 0x28), PSb = PS + *(PS + 0x40)
+        mem.write32(ps + 0x2C, 0x40);
+        mem.write32(vs + 0x1C, 0x4500_0000); // VS: +0x1c + *(VSb), VSb = VS + *(VS + 0x380) + 0x368
+        mem.write32(vs + 0x36C, 0x80);
+        mem.write32(dev + DEVICE_CURSOR, cb);
+        mem.write32(dev + DEVICE_CURSOR_LIMIT, cb + 0x1000);
+        mem.write32(dev + 0x34B8, 0x4600_0004); // the ring's next free byte (aligned up to 16)
+        mem.write32(dev + 0x34B0, 0x4601_0000); // its end
+        mem.write32(dev + 0x34CC, u32::MAX); // the kick threshold: not reached
+        mem.write32(dev + 0x2A10, 0x4700_0000); // the GPU's read position: generation 0, all read
+        mem.write8(dev + 0x2D20, 6); // the vfetch binding made for stride 0x18
+        dev
+    }
+
+    /// The allocator's fast path as 0x823357c0/0x823352e8 take it, and every case that would make
+    /// the game's allocator wrap or wait declined before anything is written.
+    #[test]
+    fn begin_vertices_takes_the_rings_fast_path_only() {
+        let mut mem = crate::mem::Memory::new();
+        let dev = begin_device(&mut mem);
+        assert_eq!(vertex_space(&mut mem, dev, 0x60), Some((0x4600_0010, 0x4600_0070)));
+        mem.write32(dev + 0x34B8, 0);
+        mem.write32(dev + 0x2C, 0x4600_0100);
+        assert_eq!(vertex_space(&mut mem, dev, 0x60), Some((0x4600_0140, 0x4600_01A0)), "no ring position yet: the cursor's + 0x3c");
+        mem.write32(dev + 0x34B8, 0x4600_FFF0);
+        assert_eq!(vertex_space(&mut mem, dev, 0x60), None, "past the ring's end: a wrap");
+        mem.write32(dev + 0x34B8, 0x4600_0004);
+        mem.write32(0x4700_0004, 3); // the GPU is a generation behind (gen 0 - 3 = 1 mod 4) and hasn't read past
+        assert_eq!(vertex_space(&mut mem, dev, 0x60), None, "the allocator would wait on the GPU");
+        mem.write32(0x4700_0004, 0x4600_0100 | 3); // ... now it has
+        assert!(vertex_space(&mut mem, dev, 0x60).is_some());
+        mem.write8(dev + 0x2A39, 0x40);
+        assert_eq!(vertex_space(&mut mem, dev, 0x60), None, "out of space before");
+        mem.write8(dev + 0x2A39, 0);
+        mem.write32(dev + 0x3354, 1);
+        assert_eq!(vertex_space(&mut mem, dev, 0x60), None, "the device's own allocator");
+    }
+
+    /// 0x823357c0's limit (+0x3290, generation +0x3294) as the game tests it: no limit, a later
+    /// generation, or the same one with the vertices ending at or before it; a generation behind
+    /// (limit gen = ring gen - 1) or past the limit in the same one makes it answer 0.
+    #[test]
+    fn vertex_space_keeps_the_rings_limit() {
+        let mut mem = crate::mem::Memory::new();
+        let dev = begin_device(&mut mem); // vertices 0x4600_0010..0x4600_0070, ring generation 0
+        let at = |mem: &mut crate::mem::Memory, lim: u32, gen: u32| {
+            mem.write32(dev + 0x3290, lim);
+            mem.write32(dev + 0x3294, gen);
+            vertex_space(mem, dev, 0x60).is_some()
+        };
+        assert!(at(&mut mem, 0, u32::MAX), "no limit");
+        assert!(at(&mut mem, 0x4600_0070, 0), "the same generation, ending at the limit");
+        assert!(!at(&mut mem, 0x4600_006C, 0), "the same generation, past it");
+        assert!(!at(&mut mem, 0x4600_8000, u32::MAX), "a generation behind");
+        assert!(at(&mut mem, 0x4600_0020, 1), "a later generation");
+    }
+
+    /// A native BeginVertices: the vertex address returned, EndVertices' words (+0x3314 the cursor
+    /// after the HLE NOP), the masks cleared with fetch slot 31 dirty, the stride byte back, and one
+    /// record with the auto-index initiator and slot 31 pointing at the vertices.
+    #[test]
+    fn begin_vertices_records_an_auto_index_draw_and_leaves_endvertices_its_cursor() {
+        let _serial = crate::hle_gfx::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        *crate::hle_gfx::NATIVE.lock().unwrap() = None;
+        let mut mem = crate::mem::Memory::new();
+        let dev = begin_device(&mut mem);
+        mem.write8(dev + 0x2FE0, 9);
+        let mut c = guest::cpu::Cpu::default();
+        (c.gpr[3], c.gpr[4], c.gpr[5], c.gpr[6]) = (dev as u64, 0xD, 4, 0x18); // a quad list, 4 vertices of 24 bytes
+        let start = begin_vertices_native(&c, &mut mem).expect("native");
+        assert_eq!(start, 0x4600_0010);
+        let cb = 0x4300_0000u32;
+        assert_eq!(mem.read32(cb + 8), HLE_MAGIC);
+        assert_eq!(mem.read32(dev + DEVICE_CURSOR), cb + 16, "the NOP's last word");
+        assert_eq!((mem.read32(dev + 0x3314), mem.read32(dev + 0x3318), mem.read32(dev + 0x3320)), (cb + 16, start, 0x18));
+        assert_eq!((mem.read32(dev + 0x34B8), mem.read32(dev + 0x34C8)), (0x4600_0070, 0x60), "the ring's position and the bytes used");
+        assert_eq!((mem.read32(dev + 0x10), mem.read32(dev + 0x14)), (0, 0x1000), "masks cleared, slot 31 dirty");
+        assert_eq!(mem.read8(dev + 0x2FE0), 9, "the stride byte restored");
+        let id = mem.read32(cb + 12 + 4);
+        let d = crate::hle_gfx::NATIVE.lock().unwrap().as_mut().unwrap().draws.take(id).expect("the record");
+        assert_eq!(d.init, 4 << 16 | 0xD | 0x80, "count, prim, auto index");
+        let mut at = 0;
+        let mut slot31 = None;
+        for &(base, n) in &d.runs {
+            if base <= 0x48BA && 0x48BA < base + n {
+                slot31 = Some(d.vals[at + (0x48BA - base) as usize..at + (0x48BA - base) as usize + 6].to_vec());
+            }
+            at += n as usize;
+        }
+        assert_eq!(slot31.unwrap(), vec![1, 0, 1, 0, 0x0600_0010 | 3, 0x60 | 0x1000_0002], "slot 31: the vertices (physical) and their size");
+        mem.write8(dev + 0x2A38, 2);
+        assert!(begin_vertices_native(&c, &mut mem).is_some(), "predicated tiling: native too (the NOP runs in every tile's pass)");
+    }
+
+    /// A shader commit that declines (the relink case) writes nothing: the game's call behind it must
+    /// see the old draw mode, which forces its vertex-shader path.
+    #[test]
+    fn declined_shader_commit_leaves_the_draw_mode() {
+        let mut mem = crate::mem::Memory::new();
+        let dev = begin_device(&mut mem);
+        mem.write32(dev + 0x10, 1 << (52 - 32)); // a pixel-shader change
+        mem.write32(dev + 0x28D4, 5);
+        mem.write8(dev + 0x2A3A, 0x80); // the relink path: the runtime's
+        assert_eq!(commit_shaders(&mut mem, dev), Err(3));
+        assert_eq!(mem.read32(dev + 0x28D4), 5, "the mode untouched");
+    }
+
+    /// The native draw's shader commit: nothing to do without the shader-change bits; a vertex shader
+    /// whose vfetch binding misses its cache (declaration id or a used stream's stride changed) goes
+    /// to the runtime (it patches the microcode); a hit stamps the binding's fence and records the
+    /// strides it was made for; with a pixel shader the draw mode is forced to 4, which forces the
+    /// vertex shader path and dirties RB_MODECONTROL.
+    #[test]
+    fn native_commit_declines_binding_misses_and_keeps_the_runtimes_bookkeeping() {
+        let _serial = crate::hle_gfx::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut m = machine();
+        let (dev, ps, vs, decl) = (DEVICE, 0x4100_0000u32, 0x4200_0000u32, 0x4300_0000u32);
+        let w64 = |m: &mut Machine, a: u32, v: u64| {
+            m.mem.write32(a, (v >> 32) as u32);
+            m.mem.write32(a + 4, v as u32);
+        };
+        m.mem.write32(dev + crate::hle_gfx::DEVICE_PS, ps);
+        m.mem.write32(dev + crate::hle_gfx::DEVICE_VS, vs);
+        m.mem.write32(dev + 0x2D10, decl);
+        m.mem.write32(dev + 0x28D4, 4); // the draw mode already 4
+        m.mem.write32(dev + 0x2A1C, 99); // the device's fence
+        m.mem.write32(decl + 0x30, 7); // the declaration's id
+        w64(&mut m, decl + 0x20, 0xFF); // stream 0 used
+        w64(&mut m, dev + 0x2FE0, 0x10); // stream 0's stride now
+        w64(&mut m, dev + 0x10, 0);
+        assert_eq!(commit_shaders(&mut m.mem, dev), Ok(()), "no change bits: nothing to commit");
+
+        w64(&mut m, dev + 0x10, 1 << 51); // the vertex shader path
+        m.mem.write32(vs + 0x28, 6); // the binding was made for declaration 6
+        assert_eq!(commit_shaders(&mut m.mem, dev), Err(2), "another declaration: the runtime re-patches");
+        m.mem.write32(vs + 0x28, 7);
+        w64(&mut m, vs + 0x30, 0x0C); // made for stride 0x0c
+        assert_eq!(commit_shaders(&mut m.mem, dev), Err(2), "a used stream's stride changed");
+        w64(&mut m, vs + 0x30, 0x10);
+        w64(&mut m, dev + 0x2FE0, 0x10_0010); // an unused stream's stride may differ
+        assert_eq!(commit_shaders(&mut m.mem, dev), Ok(()));
+        assert_eq!(m.mem.read32(vs + 0x40), 99, "the binding's fence");
+        assert_eq!((m.mem.read32(dev + 0x2D20), m.mem.read32(dev + 0x2D24)), (0, 0x10_0010), "the strides it is used with");
+
+        m.mem.write32(dev + 0x28D4, 0x105); // a pixel shader, draw mode 5
+        w64(&mut m, dev + 0x10, 1 << 52);
+        assert_eq!(commit_shaders(&mut m.mem, dev), Ok(()));
+        assert_eq!(m.mem.read32(dev + 0x28D4), 0x104, "the draw mode forced to 4");
+        assert_eq!((m.mem.read32(dev + 0x10), m.mem.read32(dev + 0x14)), (1 << 20 | 1 << 19, 1 << 3), "the VS path and RB_MODECONTROL marked");
+    }
+
+    /// Resolve's copy registers from its arguments (#171 M1b): a frame-sized k_8_8_8_8 target
+    /// (1280x720, pitch 1280, the night match's 0x0a7a4000), the source surface single-sampled, no
+    /// rect or point; then a destination point moves DEST_BASE by whole 32-texel tiles.
+    #[test]
+    fn resolve_copy_registers_follow_the_runtimes_resolve() {
+        let mut mem = crate::mem::Memory::new();
+        let (dev, tex, rt, point) = (0x4000_0000u32, 0x4001_0000u32, 0x4002_0000u32, 0x4003_0000u32);
+        let fetch = [1280 << 17, 0x0A7A_4006, 1279 | 719 << 13, 0, 0, 0];
+        for (i, w) in fetch.iter().enumerate() {
+            mem.write32(tex + TEXTURE_FETCH + 4 * i as u32, *w);
+        }
+        mem.write32(dev + 0xBE2 * 4, rt); // colour target 0
+        mem.write16(rt + 0x18, 0); // one sample: sample select 0x10
+        mem.write16(0x8202_DE20 + 6 * 2, 4 << 3); // k_8_8_8_8: 4 bytes a texel
+        let r = resolve_copy(&mut mem, dev, 0, 0, tex, 0, 0, 0).unwrap();
+        assert_eq!(r, [1 << 20, 0x0A7A_4000, 720 << 16 | 1280, 6 << 7, 4]);
+        // a destination point (32, 64): rows 64 fewer, base moved by 64 rows and one tile column
+        mem.write32(point, 32);
+        mem.write32(point + 4, 64);
+        let r = resolve_copy(&mut mem, dev, 0, 0, tex, point, 0, 0).unwrap();
+        assert_eq!((r[1], r[2]), (0x0A7A_4000 + (64 * 1280 + 32 * 32) * 4, 656 << 16 | 1280));
+        assert!(resolve_copy(&mut mem, dev, 0, 0, tex, 0, 1, 0).is_none(), "mip levels: not derived");
+        // a source rect (16, 32)-..: DEST_BASE moves back by the rect's origin (texels land at point - rect)
+        let rect = 0x4004_0000u32;
+        mem.write32(rect, 16);
+        mem.write32(rect + 4, 32);
+        let r = resolve_copy(&mut mem, dev, 0, rect, tex, 0, 0, 0).unwrap();
+        let back = ((0u32.wrapping_sub(32)).wrapping_mul(1280).wrapping_add(0u32.wrapping_sub(16).wrapping_mul(32))).wrapping_mul(4);
+        assert_eq!(r[1], 0x0A7A_4000u32.wrapping_add(back));
+        // a 4x MSAA source: sample select 0x70 in RB_COPY_CONTROL (flags 0 -> 0x70 - 0x10 = 0x60)
+        mem.write16(rt + 0x18, 2);
+        assert_eq!(resolve_copy(&mut mem, dev, 0, 0, tex, 0, 0, 0).unwrap()[0], 1 << 20 | 0x60);
+        mem.write16(rt + 0x18, 1);
+        assert_eq!(resolve_copy(&mut mem, dev, 0, 0, tex, 0, 0, 0).unwrap()[0], 1 << 20 | 0x40, "2x: 0x50");
+        // a depth source (Flags 4): select 0 and the depth target's sample count
+        mem.write32(dev + 0x2F98, rt);
+        assert_eq!(resolve_copy(&mut mem, dev, 4, 0, tex, 0, 0, 0).unwrap()[0], 0x54 - 0x10, "depth, 2x: flags 4 | 0x50, select 0");
+        // a stacked (array) texture: 11-bit sizes and the info's stacked bit 3
+        mem.write32(tex + TEXTURE_FETCH + 20, 0x400);
+        mem.write32(tex + TEXTURE_FETCH + 8, 255 | 127 << 11);
+        let r = resolve_copy(&mut mem, dev, 0, 0, tex, 0, 0, 0).unwrap();
+        assert_eq!((r[2] >> 16, r[3] & 8), (128, 8));
+    }
+
+    #[test]
+    fn texture_range_covers_whole_tiles() {
+        // 100x50, pitch 128: rows rounded up to 64, 4 bytes a texel
+        let fetch = [1 << 31 | 4 << 22, 0x0010_0000 | 6, 99 | 49 << 13, 0, 0, 0];
+        let lo = crate::gpu::phys(0x0010_0000);
+        assert_eq!(texture_range(&fetch), (lo, lo + 128 * 64 * 4));
+    }
 }

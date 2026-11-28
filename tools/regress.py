@@ -3,7 +3,7 @@
 
   tools/regress.py [--cli PATH] [--ref PATH] [--states DIR] [--xex PATH] [--update] [--only NAME,...]
                    [--long] [--roundtrip]
-  --only takes case names (match_night) and check kinds (fingerprints, prefilter, frames, replays).
+  --only takes case names (match_night) and check kinds (fingerprints, prefilter, frames, replays, hle).
 
 Checks, each PASS/FAIL:
   fingerprints  deterministic headless runs whose guest memory, registers and kernel-call log
@@ -94,6 +94,33 @@ def replay_exact(report):
     return m is not None and int(m.group(1)) == 0
 
 
+# LMA_HLE_D3D=check's bounds (#171): differing draw packets per entry, beyond the top ALU constants
+# (DrawIndexedVertices, BeginVertices); Resolve's copy draw carries its own state and isn't bounded
+HLE_BOUNDS = {'0x82339ca8': 0.001, '0x823393d0': 0.01}
+
+
+def hle_check(cli, xex, case, states, cwd):
+    """(ok, summary) of the case run in LMA_HLE_D3D=check: each bounded entry's share of draw packets
+    whose GPU registers differ from the host model of the runtime's flush."""
+    state = os.path.join(states, case['state'])
+    clock, _ = state_info(cli, xex, state, cwd)
+    env = {'LMA_DETERMINISTIC': '1', 'LMA_BACKEND': 'wgpu', 'LMA_REGS': '0', 'LMA_LOAD': state, 'LMA_HLE_D3D': 'check'}
+    text = run(cli, xex, env, clock + case.get('hle_run', 3_000_000_000), cwd)
+    rows = {e: (int(n), int(d)) for e, n, d in re.findall(r'entry (0x[0-9a-f]+): (\d+) draw packets, (\d+) with other state differences', text)}
+    if not rows:
+        return False, 'no hle check tally (a build without LMA_HLE_D3D=check?)'
+    # every bounded entry must have drawn (a hook that stopped firing would otherwise pass as 0/0);
+    # a case that legitimately draws none of one lists the ones it does in regress.json's hle_entries
+    expected = case.get('hle_entries', list(HLE_BOUNDS))
+    ok, parts = True, []
+    for e, bound in HLE_BOUNDS.items():
+        n, d = rows.get(e, (0, 0))
+        share = d / n if n else 0.0
+        ok &= share <= bound and (n > 0 or e not in expected)
+        parts.append(f'{e} {d}/{n} ({100 * share:.3f}%, bound {100 * bound:g}%' + (', none drawn' if n == 0 and e in expected else '') + ')')
+    return ok, ', '.join(parts)
+
+
 def replay_chain(case, xex, tmp):
     """Replay `steps` in order in one user folder; (identical files, differing files, each step's
     last replay report)."""
@@ -125,14 +152,15 @@ def main():
     ap.add_argument('--states', default=os.path.join(REPO, 'lma-rs/states'))
     ap.add_argument('--xex', default=os.path.expanduser('~/lma/LMA_full/default.xex'))
     ap.add_argument('--update', action='store_true', help='store the current fingerprints as the baseline')
-    ap.add_argument('--only', help='comma-separated case names and/or check kinds (fingerprints, frames, replays)')
+    ap.add_argument('--only', help='comma-separated case names and/or check kinds (fingerprints, prefilter, frames, replays, hle)')
     ap.add_argument('--long', action='store_true', help='also replay recorded sessions (slow)')
     ap.add_argument('--roundtrip', action='store_true', help='also run each fingerprint case saved halfway and resumed')
+    ap.add_argument('--hle', action='store_true', help="also run LMA_HLE_D3D=check on each frames case (#171; or --only hle)")
     a = ap.parse_args()
     cfg_path = os.path.join(a.states, 'regress.json')
     cfg = json.load(open(cfg_path))
     only = set(a.only.split(',')) if a.only else None
-    # --only takes case names (match_night) and check kinds (fingerprints, frames, replays)
+    # --only takes case names (match_night) and check kinds (fingerprints, prefilter, frames, replays, hle)
     kind_of = {c['name']: k for k in ('fingerprints', 'frames', 'replays') for c in cfg.get(k, [])}
     skipped = lambda case: bool(only) and case['name'] not in only and kind_of.get(case['name']) not in only
     # the pre-filter check runs on the fingerprint cases: by their names, 'fingerprints' or 'prefilter'
@@ -167,6 +195,11 @@ def main():
                 failed += not ok
                 print(f"{'PASS' if ok else 'FAIL'} roundtrip {case['name']}: saved at {mid}, resumed: {h2} (straight run {h})")
         for case in cfg.get('frames', []):
+            # the hle check: with --hle (on the cases --only selects) or --only hle (on every case)
+            if (a.hle and not skipped(case)) or (only and 'hle' in only):
+                ok, summary = hle_check(a.cli, a.xex, case, a.states, tmp)
+                failed += not ok
+                print(f"{'PASS' if ok else 'FAIL'} hle {case['name']}: {summary}")
             if skipped(case):
                 continue
             if not a.ref:

@@ -26,6 +26,23 @@ pub enum Next {
     Tail,
 }
 
+/// twi (`word`) / tdi's condition as a Rust expression over rA's local (or `c.gpr` when it has
+/// none), the TO bits folded: < > == signed, < > unsigned, as `cpu::trap_cond`.
+fn trap_cond(w: u32, st: &State) -> String {
+    let (to, a) = ((w >> 21) & 31, (w >> 16) & 31);
+    let simm = (w & 0xFFFF) as i16 as i64;
+    let reg = if st.locals.has(Regs::gpr(a)) { name(Regs::gpr(a)) } else { format!("c.gpr[{a}]") };
+    let x = if w >> 26 == 3 { format!("({reg} as u32 as i32 as i64)") } else { format!("({reg} as i64)") };
+    let mut terms = Vec::new();
+    for (bit, cmp, unsigned) in [(16, "<", false), (8, ">", false), (4, "==", false), (2, "<", true), (1, ">", true)] {
+        if to & bit != 0 {
+            // a negative immediate in parentheses: `x<-5i64` would lex as `<-`
+            terms.push(if unsigned { format!("({x} as u64){cmp}({simm}i64 as u64)") } else if simm < 0 { format!("{x}{cmp}({simm}i64)") } else { format!("{x}{cmp}{simm}i64") });
+        }
+    }
+    if terms.is_empty() { "false".into() } else { terms.join("||") }
+}
+
 /// Registers that live in locals: integer and FP registers (M2), the cr fields, lr, ctr, ca and so.
 fn local(i: u32) -> bool {
     i < 64 || (64..72).contains(&i) || matches!(i, Regs::LR | Regs::CTR | Regs::CA | Regs::SO)
@@ -112,11 +129,13 @@ impl State {
 /// The block's body: loads, the segments with their budget exits, the tail (a next-pc expression
 /// as `translate_branch` makes it, or `0xNEXT`), with the locals stored before every exit.
 pub fn block(segs: &[Seg], tail: &str) -> String {
-    // locals: everything a native op reads or writes (helpers and the interpreter use Cpu)
+    // locals: everything a native op reads or writes (helpers and the interpreter use Cpu), and
+    // the register an inline trap tests: a twi before the block's first write of its rA reads the
+    // entry value, so that local is loaded too (gb22's twi at 0x8243664c, #145)
     let mut locals = Regs::NONE;
     let (mut gen, mut kill) = (Regs::NONE, Regs::NONE);
     for (op, _) in segs.iter().flat_map(|s| s.ops) {
-        if op.kind == Kind::Native {
+        if op.kind == Kind::Native || (op.kind == Kind::Branch && matches!(op.word >> 26, 2 | 3)) {
             let (u, d) = (Regs(op.uses.0 & local_mask()), Regs(op.defs.0 & local_mask()));
             locals = locals.union(u).union(d);
             gen = gen.union(u.minus(kill));
@@ -142,6 +161,20 @@ pub fn block(segs: &[Seg], tail: &str) -> String {
                     st.sync(op.uses);
                     st.out.push_str(text);
                     st.reload(op.defs);
+                }
+                Kind::Branch if matches!(op.word >> 26, 2 | 3) => {
+                    // twi/tdi (the divide-by-zero checks after divw: 1,588 sites in the parts): the condition on
+                    // the local, the locals stored and the interpreter run only when it traps, so
+                    // the fall-through path keeps its locals in registers (#145)
+                    let cond = trap_cond(op.word, &st);
+                    let dirty = st.dirty;
+                    let _ = write!(st.out, "if {cond}{{");
+                    st.sync_all();
+                    let _ = write!(st.out, "interp(c,m,{:#x},{:#x})?;", op.pc, op.word);
+                    let all = st.locals;
+                    st.reload(all);
+                    st.out.push('}');
+                    st.dirty = dirty;
                 }
                 Kind::Interp | Kind::Branch => {
                     // a trap or anything the interpreter runs: everything may change
@@ -272,6 +305,9 @@ fn native(op: &Op) -> String {
                 30 => format!("-{fa}.mul_add({fc},-{fb})"),
                 31 => format!("-{fa}.mul_add({fc},{fb})"),
                 _ => match bits(21, 30) {
+                    0 | 32 => return format!("cr{}=n::fcmp({fa},{fb});", bits(6, 8)),
+                    15 | 815 => format!("n::fctiz({},{fb})", bits(21, 30)),
+                    846 => format!("n::fcfid({fb})"),
                     12 => format!("{fb} as f32 as f64"),
                     40 => format!("-{fb}"),
                     72 => fb.clone(),
@@ -292,6 +328,12 @@ fn native(op: &Op) -> String {
                 _ => format!("m.write16(e,{} as u16)", r(d)),
             };
             s = format!("{{let e=n::ea({},{simm});{wr};{}=e as u64;}}", r(a), r(a));
+        }
+        30 => {
+            // rldimi reads ra, rldcl/rldcr rb; the others neither (their locals may not exist)
+            let ra = if op.uses.has(Regs::gpr(a)) { r(a) } else { "0u64".into() };
+            let rb = if op.uses.has(Regs::gpr(b)) { r(b) } else { "0u64".into() };
+            s = set(a, format!("n::md30({w:#x},{},{ra},{rb})", r(d)));
         }
         58 => {
             let ds = (w & 0xFFFC) as i16 as i32;
@@ -317,7 +359,13 @@ fn native(op: &Op) -> String {
                     40 => format!("{}.wrapping_sub({})", r(b), r(a)),
                     235 => format!("n::mullw({},{})", r(a), r(b)),
                     104 => format!("n::neg({})", r(a)),
-                    _ => unreachable!("not native"),
+                    _ => {
+                        // `n::xo`, with ca passed and kept only by the forms that read and write it
+                        let (uses_ca, defs_ca) = (op.uses.has(Regs::CA), op.defs.has(Regs::CA));
+                        let rb = if op.uses.has(Regs::gpr(b)) { r(b) } else { "0u64".into() };
+                        let call = format!("n::xo({xo9},{},{rb},{})", r(a), if uses_ca { "ca" } else { "false" });
+                        return if defs_ca { format!("{{let (v,k)={call};ca=k;{}}}", set(d, "v".into())) } else { set(d, format!("{call}.0")) };
+                    }
                 };
                 return set(d, v);
             }
@@ -393,6 +441,18 @@ fn native(op: &Op) -> String {
                     format!("{{let e={eau};{wr};{}=e as u64;}}", r(a))
                 }
                 54 | 86 | 246 | 278 | 598 | 854 | 982 => String::new(),
+                // FP indexed (`rec::fpx_mem`): the address from ra0 + rb, written back by the update forms
+                535 | 567 | 599 | 631 | 663 | 695 | 727 | 759 | 983 => {
+                    let x = match xo {
+                        535 | 567 => format!("f{d}=f32::from_bits(m.read32(e)) as f64;"),
+                        599 | 631 => format!("f{d}=f64::from_bits(m.read64(e));"),
+                        663 | 695 => format!("m.write32(e,(f{d} as f32).to_bits());"),
+                        727 | 759 => format!("m.write64(e,f{d}.to_bits());"),
+                        _ => format!("m.write32(e,f{d}.to_bits() as u32);"),
+                    };
+                    let up = if matches!(xo, 567 | 631 | 695 | 759) { format!("{}=e as u64;", r(a)) } else { String::new() };
+                    format!("{{let e={ea};{x}{up}}}")
+                }
                 _ => unreachable!("not native: {w:#x}"),
             };
         }
@@ -424,18 +484,18 @@ mod tests {
         );
     }
 
-    /// A helper in the middle (lfsx: FP indexed, with r1 as its address) sees the stored r1 and the locals
+    /// A helper in the middle (lwarx: the reservation, with r1 as its address) sees the stored r1 and the locals
     /// it writes are reloaded; a mid-superblock budget exit stores only what is dirty so far.
     #[test]
     fn helpers_and_budget_exits_sync_the_locals() {
-        let o = ops(&[(14 << 26) | (1 << 21) | (1 << 16) | 0x10, (31 << 26) | (2 << 21) | (1 << 16) | (4 << 11) | (535 << 1), (31 << 26) | (3 << 21) | (3 << 16) | (3 << 11) | (266 << 1)]);
+        let o = ops(&[(14 << 26) | (1 << 21) | (1 << 16) | 0x10, (31 << 26) | (2 << 21) | (1 << 16) | (4 << 11) | (20 << 1), (31 << 26) | (3 << 21) | (3 << 16) | (3 << 11) | (266 << 1)]);
         let mut o = o;
-        o[1].1 = "fpx_mem(c,m,535,2,1,4);".into();
+        o[1].1 = "lwarx(c,m,2,1,4);".into();
         let segs = [Seg { ops: &o[..2], count: 2, next: Next::Check(0x8200_0008) }, Seg { ops: &o[2..], count: 1, next: Next::Tail }];
         let body = block(&segs, "0x8200000c");
         assert_eq!(
             body,
-            "let mut r1=c.gpr[1];let mut r3=c.gpr[3];r1=r1.wrapping_add(16u64);c.gpr[1]=r1;fpx_mem(c,m,535,2,1,4);\
+            "let mut r1=c.gpr[1];let mut r3=c.gpr[3];r1=r1.wrapping_add(16u64);c.gpr[1]=r1;lwarx(c,m,2,1,4);\
              *b-=2;if *b<=0{return Ok(0x82000008)}r3=r3.wrapping_add(r3);*b-=1;c.gpr[3]=r3;0x8200000c"
         );
     }
@@ -447,6 +507,35 @@ mod tests {
         let body = block(&[Seg { ops: &o, count: 2, next: Next::Tail }], "let t=c.branch_cond(12,2);if t{0x82000010}else{0x82000008}");
         assert!(body.starts_with("let mut r3=c.gpr[3];let mut r4=c.gpr[4];let mut cr0:u8;let mut so=c.so;r3=r3.wrapping_add(r4);cr0=n::cr0(r3,so);*b-=2;"), "{body}");
         assert!(body.contains("c.gpr[3]=r3;c.cr[0]=cr0;let t=c.branch_cond"), "{body}");
+    }
+
+    /// A twi between native ops (divw's divide-by-zero check, #145): the condition reads the local,
+    /// and the locals are stored and reloaded only inside the trapping branch; the fall-through
+    /// keeps r3 dirty, stored once at the tail.
+    #[test]
+    fn traps_keep_the_locals_on_the_fall_through() {
+        // addi r3,r3,1; twi 4 (eq),r3,0 (twi 4: tweqi); addi r3,r3,1
+        let twi = (3 << 26) | (4 << 21) | (3 << 16);
+        let o = ops(&[(14 << 26) | (3 << 21) | (3 << 16) | 1, twi, (14 << 26) | (3 << 21) | (3 << 16) | 1]);
+        let body = block(&[Seg { ops: &o, count: 3, next: Next::Tail }], "0x8200000c");
+        assert_eq!(
+            body,
+            "let mut r3=c.gpr[3];r3=r3.wrapping_add(1u64);\
+             if (r3 as u32 as i32 as i64)==0i64{c.gpr[3]=r3;interp(c,m,0x82000004,0xc830000)?;r3=c.gpr[3];}\
+             r3=r3.wrapping_add(1u64);*b-=3;c.gpr[3]=r3;0x8200000c"
+        );
+        // a trap before the block's first write of its register reads the entry value: loaded
+        // (li r3,1 after it would otherwise leave r3 declared but unset at the test)
+        let o = ops(&[twi, (14 << 26) | (3 << 21) | 1]);
+        let body = block(&[Seg { ops: &o, count: 2, next: Next::Tail }], "0x82000008");
+        assert!(body.starts_with("let mut r3=c.gpr[3];if (r3 as u32 as i32 as i64)==0i64{"), "{body}");
+        // tdi with every TO bit and a negative immediate (in parentheses: `<-1` would lex as `<-`),
+        // on a register no native op touches: read from Cpu
+        let st = State { locals: Regs::NONE, dirty: Regs::NONE, out: String::new() };
+        assert_eq!(
+            trap_cond((2 << 26) | (31 << 21) | (7 << 16) | 0xFFFF, &st),
+            "(c.gpr[7] as i64)<(-1i64)||(c.gpr[7] as i64)>(-1i64)||(c.gpr[7] as i64)==(-1i64)||((c.gpr[7] as i64) as u64)<(-1i64 as u64)||((c.gpr[7] as i64) as u64)>(-1i64 as u64)"
+        );
     }
 
     /// Opt-in (`LMA_EMIT_TEST=1`, ~1 min): random blocks emitted as Rust, compiled into a scratch
@@ -465,9 +554,31 @@ mod tests {
             .into_iter()
             .filter(|&w| {
                 let op = decode(w, 0x8200_1000);
-                matches!(op.kind, Kind::Native | Kind::Helper) && crate::translate(0x8200_1000, w).is_some() && !matches!(w >> 26, 2 | 3)
+                (matches!(op.kind, Kind::Native | Kind::Helper) && crate::translate(0x8200_1000, w).is_some()) || matches!(w >> 26, 2 | 3) // traps: inline conditions (#145)
             })
             .collect();
+        // vector words (#145): random opcode 4-6 words the recompiler hands to a VMX helper, standard
+        // and VMX128 forms alike, at most 6 per mnemonic (the driver compares all 128 vector registers)
+        let mut per: std::collections::HashMap<&'static str, u32> = Default::default();
+        for _ in 0..400_000 {
+            let w = ((4 + rng.next() % 3) << 26) as u32 | (rng.next() as u32 & 0x03FF_FFFF);
+            let Some(name) = ppc::lookup(w) else { continue };
+            if !crate::is_vector(w) || crate::translate(0x8200_1000, w).is_none() || decode(w, 0x8200_1000).kind != Kind::Helper {
+                continue;
+            }
+            let k = per.entry(name).or_default();
+            if *k < 6 {
+                *k += 1;
+                pool.push(w);
+            }
+        }
+        assert!(per.len() >= 40, "only {} vector mnemonics drawn: {:?}", per.len(), per.keys());
+        // twi/tdi (words() has none): random TO bits and rA, small immediates, so some fire and most don't
+        for _ in 0..60 {
+            let (op, to, a) = (2 + (rng.next() % 2) as u32, (rng.next() % 32) as u32, (rng.next() % 32) as u32);
+            let imm = [0u32, 1, 0xFFFF, 0x7FFF, 0x8000][(rng.next() % 5) as usize];
+            pool.push((op << 26) | (to << 21) | (a << 16) | imm);
+        }
         // shuffle
         for i in (1..pool.len()).rev() {
             let j = (rng.next() % (i as u64 + 1)) as usize;
@@ -481,7 +592,7 @@ mod tests {
         let mut table = String::from("pub static BLOCKS: &[(&[u32], u32, Blk)] = &[\n");
         let mut i = 0;
         let mut k = 0;
-        while k < pool.len() && i < 400 {
+        while k < pool.len() && i < 1200 {
             let n = 1 + (rng.next() % 8) as usize;
             let ws: Vec<u32> = pool[k..(k + n).min(pool.len())].to_vec();
             k += n;
@@ -530,12 +641,20 @@ fn random_cpu(rng: &mut Rng) -> Cpu {
     }
     for f in 0..8 { c.cr[f] = (rng.next() & 15) as u8; }
     c.lr = rng.next() & 0xFFFF_FFFC; c.ctr = rng.next(); c.ca = rng.next() & 1 == 1; c.so = rng.next() & 1 == 1; c.ov = rng.next() & 1 == 1; c.fpscr = (rng.next() & 3) as u32;
+    for v in c.vr.iter_mut() {
+        // random bytes, or four floats in an everyday range (lanes of NaN bits alone test little)
+        if rng.next() % 2 == 0 {
+            for x in v.iter_mut() { *x = rng.next() as u8; }
+        } else {
+            for l in 0..4 { let f = ((rng.next() % 20001) as f32 - 10000.0) / 64.0; v[4 * l..4 * l + 4].copy_from_slice(&f.to_bits().to_be_bytes()); }
+        }
+    }
     c
 }
-fn state(c: &Cpu, m: &mut Memory) -> (Vec<u64>, [u8; 8], (bool, bool, bool, u64, u64, u32), Vec<u64>, Vec<u8>) {
+fn state(c: &Cpu, m: &mut Memory) -> (Vec<u64>, [u8; 8], (bool, bool, bool, u64, u64, u32), Vec<u64>, Vec<u8>, Vec<[u8; 16]>) {
     let mut mem = vec![0u8; SPAN as usize];
     m.read(BASE, &mut mem);
-    (c.gpr.to_vec(), c.cr, (c.ca, c.so, c.ov, c.lr, c.ctr, c.fpscr), c.fpr.iter().map(|f| f.to_bits()).collect(), mem)
+    (c.gpr.to_vec(), c.cr, (c.ca, c.so, c.ov, c.lr, c.ctr, c.fpscr), c.fpr.iter().map(|f| f.to_bits()).collect(), mem, c.vr.clone())
 }
 #[test]
 fn blocks_match() {
@@ -557,10 +676,17 @@ fn blocks_match() {
                     c1.pc = 0x8200_1000 + 4 * j as u32;
                     if c1.exec(&mut m1, w).is_err() { ok = false; break; }
                 }
-                if !ok { continue; }
                 let mut c2 = c0.clone();
                 let mut b: i64 = if exit { *split as i64 } else { 1 << 40 };
                 let r = blk(&mut c2, &mut m2, &mut b);
+                // the interpreter stopped (a trap that fired, or an op it refuses): the block stops too
+                if !ok {
+                    if r.is_ok() && words[..n].iter().any(|w| matches!(w >> 26, 2 | 3)) {
+                        failures.push(format!("block {bi} exit={exit} words {:x?}: the interpreter stopped (a fired trap, or an op it refuses, in a block with a trap), the block ran on", words));
+                        break;
+                    }
+                    continue;
+                }
                 let want = if exit { 0x8200_2000 } else { 0x8200_3000 };
                 let s1 = state(&c1, &mut m1);
                 let s2 = state(&c2, &mut m2);
@@ -571,6 +697,7 @@ fn blocks_match() {
                     if s1.2 != s2.2 { why += &format!(" flags/lr/ctr {:?}/{:?}", s1.2, s2.2); }
                     if s1.3 != s2.3 { why += " fpr"; }
                     if s1.4 != s2.4 { why += " memory"; }
+                    for v in 0..128 { if s1.5[v] != s2.5[v] { why += &format!(" v{v}:{:02x?}/{:02x?}", s1.5[v], s2.5[v]); } }
                     if !matches!(r, Ok(pc) if pc == want) { why += &format!(" exit {:?}", r.as_ref().ok()); }
                     failures.push(format!("block {bi} exit={exit} words {:x?}:{why}", words));
                     break;

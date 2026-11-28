@@ -145,3 +145,87 @@ pub fn lha(v: u16) -> u64 {
 pub fn lwa(v: u32) -> u64 {
     v as i32 as i64 as u64
 }
+/// fcmpu / fcmpo: the cr field (unordered = FU alone, the field's fourth bit, where integer compares put SO; neither touches the FPSCR here, as
+/// `Cpu::fp`).
+#[inline(always)]
+pub fn fcmp(a: f64, b: f64) -> u8 {
+    if a.is_nan() || b.is_nan() { 1 } else if a < b { LT } else if a > b { GT } else { EQ }
+}
+/// fctiwz (15) / fctidz (815): toward zero, saturating, NaN to the most negative integer, as the
+/// FPR bits (`Cpu::fp_to_int`'s z forms; they don't read FPSCR[RN]).
+#[inline(always)]
+pub fn fctiz(xo10: u32, b: f64) -> f64 {
+    let v = b.trunc();
+    let bits = if xo10 == 15 {
+        (if v.is_nan() { i32::MIN } else { v.clamp(i32::MIN as f64, i32::MAX as f64) as i32 }) as u32 as u64
+    } else {
+        (if v.is_nan() { i64::MIN } else { v as i64 }) as u64
+    };
+    f64::from_bits(bits)
+}
+/// fcfid: the FPR's bits as a signed integer, converted.
+#[inline(always)]
+pub fn fcfid(b: f64) -> f64 {
+    b.to_bits() as i64 as f64
+}
+/// Opcode 30's rotates (rldicl, rldicr, rldic, rldimi, rldcl, rldcr; sub-ops 0..4), `rec::md30`'s
+/// value: `s` = rS, `a` = rA's old value (rldimi inserts into it), `b` = rB (rldcl, rldcr). `w` is
+/// a literal at every call site, so the field decoding folds away.
+#[inline(always)]
+pub fn md30(w: u32, s: u64, a: u64, b: u64) -> u64 {
+    use crate::cpu::mask64;
+    let f = |from: u32, to: u32| (w >> (31 - to)) & ((1 << (to - from + 1)) - 1);
+    let sh = f(16, 20) | (f(30, 30) << 5);
+    let mb6 = f(21, 25) | (f(26, 26) << 5);
+    match f(27, 29) {
+        0 => s.rotate_left(sh) & mask64(mb6, 63),
+        1 => s.rotate_left(sh) & mask64(0, mb6),
+        2 => s.rotate_left(sh) & mask64(mb6, 63 - sh),
+        3 => {
+            let m = mask64(mb6, 63 - sh);
+            (s.rotate_left(sh) & m) | (a & !m)
+        }
+        _ => {
+            let n = b as u32 & 63;
+            if f(30, 30) == 0 { s.rotate_left(n) & mask64(mb6, 63) } else { s.rotate_left(n) & mask64(0, mb6) }
+        }
+    }
+}
+/// XO-form arithmetic without OE (`rec::xo`): (result, ca). The forms that don't write ca return
+/// it unchanged. `xo9` is a literal at every call site.
+#[inline(always)]
+pub fn xo(xo9: u32, a: u64, b: u64, ca: bool) -> (u64, bool) {
+    let (a32, b32) = (a as u32, b as u32);
+    match xo9 {
+        266 => (a.wrapping_add(b), ca),
+        40 => (b.wrapping_sub(a), ca),
+        104 => ((a as i64).wrapping_neg() as u64, ca),
+        235 => ((a32 as i32 as i64).wrapping_mul(b32 as i32 as i64) as u64, ca),
+        233 => ((a as i64).wrapping_mul(b as i64) as u64, ca),
+        75 => ((((a32 as i32 as i64) * (b32 as i32 as i64)) >> 32) as u64, ca),
+        11 => (((a32 as u64 * b32 as u64) >> 32) as u64, ca),
+        73 => ((((a as i64 as i128) * (b as i64 as i128)) >> 64) as u64, ca),
+        9 => ((((a as u128) * (b as u128)) >> 64) as u64, ca),
+        491 => (if b32 == 0 { 0 } else { (a32 as i32).wrapping_div(b32 as i32) as u32 as u64 }, ca),
+        459 => (if b32 == 0 { 0 } else { (a32 / b32) as u64 }, ca),
+        489 => (if b == 0 { 0 } else { (a as i64).wrapping_div(b as i64) as u64 }, ca),
+        457 => (if b == 0 { 0 } else { a / b }, ca),
+        10 => (a.wrapping_add(b), a32.checked_add(b32).is_none()),
+        8 => (b.wrapping_sub(a), b32 >= a32),
+        138 => {
+            let (s1, c1) = a32.overflowing_add(b32);
+            let (_, c2) = s1.overflowing_add(ca as u32);
+            (a.wrapping_add(b).wrapping_add(ca as u64), c1 | c2)
+        }
+        136 => {
+            let (s1, c1) = (!a32).overflowing_add(b32);
+            let (_, c2) = s1.overflowing_add(ca as u32);
+            ((!a).wrapping_add(b).wrapping_add(ca as u64), c1 | c2)
+        }
+        202 => (a.wrapping_add(ca as u64), a32.checked_add(ca as u32).is_none()),
+        200 => ((!a).wrapping_add(ca as u64), (!a32).checked_add(ca as u32).is_none()),
+        234 => (a.wrapping_add(ca as u64).wrapping_sub(1), a32 != 0 || ca),
+        232 => ((!a).wrapping_add(ca as u64).wrapping_sub(1), !a32 != 0 || ca),
+        _ => unreachable!("xo {xo9}"),
+    }
+}

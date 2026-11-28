@@ -142,4 +142,20 @@ mod tests {
         assert_eq!(InputKind::PlayStation.face_buttons(), ["Cross", "Circle", "Square", "Triangle"]);
         assert_eq!(InputKind::Xbox.face_buttons(), ["A", "B", "X", "Y"]);
     }
+
+    /// A glyph set's folder: `LMA_GLYPHS_<SET>` first when it is a folder; a set found nowhere is None
+    /// (a set name of the test's own, so no other test's variable or a release's assets interfere).
+    #[test]
+    fn glyph_folders_come_from_the_variable_first() {
+        assert_eq!(glyphs_dir("zztest"), None);
+        let d = std::env::temp_dir().join(format!("lma-glyphs-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::env::set_var("LMA_GLYPHS_ZZTEST", &d);
+        assert_eq!(glyphs_dir("zztest"), Some(d.clone()));
+        // a variable naming no folder falls through to the other places (none here)
+        std::env::set_var("LMA_GLYPHS_ZZTEST", d.join("missing"));
+        assert_eq!(glyphs_dir("zztest"), None);
+        std::env::remove_var("LMA_GLYPHS_ZZTEST");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

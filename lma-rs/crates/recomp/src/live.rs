@@ -230,4 +230,54 @@ mod tests {
         assert_eq!(bl[0].succ, Succ::Exit, "jump outside");
         assert_eq!(bl[1].succ, Succ::Exit, "a call (bl)");
     }
+
+    /// twi (here: trap if r3 == 0) ends a block and leaves: the interpreter takes a trap that
+    /// fires, and its handler may read any register. The word after it starts the next block.
+    #[test]
+    fn a_trap_ends_its_block_as_an_exit() {
+        let twi = (3 << 26) | (4 << 21) | (3 << 16);
+        let (bl, lv) = run(&[addi(3, 3, 1), twi, addi(4, 3, 2), BLR]);
+        assert_eq!(bl.len(), 2, "{bl:?}");
+        assert_eq!(bl[0].succ, Succ::Exit);
+        assert_eq!(bl[1].start, 0x8200_0008, "the word after the trap is a leader");
+        assert_eq!(lv[0].1, Regs::all());
+    }
+
+    /// bdnz (BO 16) loops while CTR - 1 != 0: two successors, and it both reads and writes CTR.
+    #[test]
+    fn bdnz_reads_and_writes_ctr_and_has_two_successors() {
+        let (bl, lv) = run(&[addi(3, 3, 1), bc(16, 0, -4), BLR]);
+        assert_eq!(bl[0].succ, Succ::Two(0x8200_0000, 0x8200_0008), "{bl:?}");
+        assert!(bl[0].gen.has(Regs::CTR) && bl[0].kill.has(Regs::CTR), "{:?} {:?}", bl[0].gen, bl[0].kill);
+        assert!(lv[0].0.has(Regs::CTR), "CTR is live into the loop");
+    }
+
+    /// bc with BO 20 (branch always) inside the function has one successor, like b.
+    #[test]
+    fn branch_always_bc_has_one_successor() {
+        let (bl, _) = run(&[bc(20, 0, 8), addi(3, 3, 1), BLR]);
+        assert_eq!(bl[0].succ, Succ::One(0x8200_0008), "{bl:?}");
+    }
+
+    /// bcl (a conditional call), an absolute b (AA = 1) and a target before the function's start
+    /// all leave the function's control flow.
+    #[test]
+    fn calls_absolute_and_outside_targets_exit() {
+        let (bl, _) = run(&[bc(12, 0, 8) | 1, addi(3, 3, 1), BLR]);
+        assert_eq!(bl[0].succ, Succ::Exit, "bcl");
+        let (bl, _) = run(&[b(0x100) | 2, BLR]);
+        assert_eq!(bl[0].succ, Succ::Exit, "absolute b");
+        let (bl, _) = run(&[bc(12, 0, -8), BLR]);
+        assert_eq!(bl[0].succ, Succ::Exit, "a conditional branch before the start");
+    }
+
+    /// A function whose last block runs off its end (no branch) exits there: the next function's
+    /// code isn't this one's.
+    #[test]
+    fn running_off_the_end_is_an_exit() {
+        let (bl, lv) = run(&[addi(3, 3, 1), addi(4, 4, 1)]);
+        assert_eq!(bl.len(), 1);
+        assert_eq!(bl[0].succ, Succ::Exit);
+        assert_eq!(lv[0].1, Regs::all());
+    }
 }

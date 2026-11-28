@@ -128,10 +128,12 @@ impl Audio {
             f32::from_be_bytes([samples[o], samples[o + 1], samples[o + 2], samples[o + 3]])
         };
         const K: f32 = std::f32::consts::FRAC_1_SQRT_2;
-        // LMA_NATIVE_AUDIO=1: the frame is the host engine's mix, whatever the guest submitted
+        // LMA_NATIVE_AUDIO=1: the frame is the host engine's mix, whatever the guest submitted;
+        // during a movie the guest's (its sound isn't XACT), the host advancing unheard. When the
+        // output device pulls the host mix itself, it advances it there.
         let mut host = [[0f32; 2]; FRAME];
-        let native = crate::native_audio::enabled();
-        if native {
+        let native = crate::native_audio::enabled() && !crate::native_audio::movie();
+        if crate::native_audio::enabled() && !crate::native_audio::device_pulls() {
             crate::native_audio::mix(&mut host);
         }
         let mut out = self.out.lock().unwrap();

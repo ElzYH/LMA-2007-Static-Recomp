@@ -15,6 +15,12 @@
 //! callback: the guest mixer and the XMA hardware model it drives stop running (a frame of host
 //! mix goes out on the callback's schedule instead).
 //!
+//! Movies (`.xmv`: the intro, the front end's attract loop) aren't XACT: their sound goes through
+//! the game's own mixer. While one is open (`set_movie`, from the file system) the guest mixer
+//! runs at every level and its frame is what plays, as without native audio; the host engine
+//! keeps advancing, silent, so a cue doesn't wait for the movie to end. Without this the intro
+//! played silent.
+//!
 //! A state loaded mid-game saved its banks before these hooks saw them: a sound bank first met
 //! at Play is found through the `KBDS` data its object points at, and a wave bank the host
 //! engine lacks is read from the game files by name (`LMA_AUDIO_LANGUAGE`, default `Data_01`,
@@ -84,6 +90,18 @@ pub fn set_device_pulls(on: bool) {
 
 pub fn device_pulls() -> bool {
     DEVICE_PULLS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A movie is playing (`Machine::service_audio` sets it from the open files): the game's own
+/// mixer is what plays then.
+static MOVIE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_movie(on: bool) {
+    MOVIE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn movie() -> bool {
+    MOVIE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 struct State {

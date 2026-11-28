@@ -100,10 +100,13 @@ read at run time: window icon, and the Dock icon on macOS; `lma-cli xex-icon <xe
 local bundle's .icns; #841). While the window can't be seen (minimised, covered, another Space) the
 game and its sound run on but nothing is drawn, and Bevy's loop runs 4 times a second (#841:
 drawing is ~65% of a match's CPU).
+While it can be seen, Bevy updates when the game thread hands over a frame (it wakes winit's loop), on input, or 25 ms after the last update, instead of at every display refresh: 120 a second on a ProMotion display, twice the game's 60 (#846; `LMA_REDRAW=every` keeps the continuous loop).
+Bevy itself runs lean: 2 task threads, no pipelined render thread and no `bevy_audio`, whose own output stream mixed silence all session; the game's sound is `audio_out` and `menu_sound`, on cpal (#1030: idle inbox -13% CPU, night match -5%).
 
 Profiling (#6): `LMA_FRAME_PROFILE=1 lma-app ...` logs every 2 s where each guest frame's wall
 time goes: game thread (guest code, kernel, command processor and its waits, sleep), render
 thread (busy, GPU waits, idle), and how long GPU interrupts hold the command processor.
+lma-cli's end-of-run `host time` split (code, kernel HLE, GPU) needs `LMA_HOST_TIME=1` (or the frame profile): its clock reads cost 1.7-2.5% of a headless run (#145).
 `LMA_GPU_TIMING=1` adds GPU time per pass category. The profile line also breaks the render thread's
 draw path down (CPU transform, ps setup, vwin, consts, record; setup misses / refreshed / re-validated /
 kept by the write watch); `LMA_ENCODE_LOG=1` prints encode_batch's phases every 300th batch and
@@ -216,6 +219,62 @@ the thread parks on its second unmoved poll as `Wait::GpuMoved` and wakes the mo
 fence or moves its read pointer (at most 0.25 ms later anyway), so a match's fences, which land at the
 next command-processor run, cost no oversleep; deterministic runs spin as without the hook. Test scheduler changes live: the headless deterministic run hid two of the
 three bugs the first build had (LESSONS).
+
+HLE D3D (#171, `LMA_HLE_D3D`, `2` by default; `=0` turns every D3D hook off): the game's D3D runtime calls are hooked by address
+(`hooks.rs`; map and per-frame counts on #171) and answered on the host step by step. A hook that must
+stay in order with draws still going through the command buffer writes a PM4 NOP (`HLE1`, an op, its
+arguments) at the device's cursor (device +0x28, room checked against +0x30 as the runtime does); the
+command processor hands it to the backend in stream order. `=1` (M1a): Resolve marks its destination
+texture, and resolves into it stay GPU textures with no read-back or landing (night match: render
+thread 10.1 -> 7.2 ms, 16 MB a frame landed -> 0); `LMA_HLE_LOG=1` prints the tallies. A save state first
+lands every copy kept on the GPU (and lma-cli's skipped read-backs, #864) whose memory guest code hasn't
+written since, and carries the native draws' pending records; a load resets the native register model
+(#1029: a face composed once came back black). `=check` (M2):
+each draw entry snapshots the device's register shadow, filed under the address its packets start at,
+and the command processor compares it with its own registers at that draw's packets (every tiling
+pass finds its call); lma-cli prints the differences per entry and which packets wrote the top ALU
+constants (the shader commit 0x82343df0 loads c252..255 of each bank). A native draw has to repeat
+the runtime's flush (the dirty groups, those loads), not copy the whole shadow: Resolve and clears
+change GPU registers the shadow never sees. `=check`'s model (`hle_gfx::Model`) does that: dirty masks
+at device +0x00..+0x20 -> shadow groups, the bound shaders' literal constants, SQ_* from the shaders,
+the partial flushes of Resolve, Clear and 0x8233df48 (night match: 44 of 336k draw packets differ).
+`=2` (experimental): DrawIndexedVertices native, a block-table entry with the game's draw behind it
+(it declines on the relink path and VS-binding cache misses, where the runtime patches the microcode);
+it writes the model's changed register runs into a host record (`hle_gfx::NATIVE`) and one `HLE_DRAW`
+NOP, and the command processor applies the record (`Gpu::draw_now`); constants skip the MMIO mirror.
+BeginVertices (the menus' and day screens' immediate-mode draws, ~98% of their draws) is native too
+(`LMA_HLE_BEGIN=0` keeps the game's): it takes the vertex space from the game's ring as its allocator
+does (declining a wrap or a wait for the GPU), records an auto-index draw with fetch slot 31 pointing at
+the vertices, and leaves +0x3314 at the NOP so the game's EndVertices restores the cursor. A record's
+constants re-mark only the 64-register blocks whose words changed (85.7% of constant words are unchanged
+from the previous record on the night match). With `LMA_HLE_LOG=1` the command processor also counts the
+auto-index list draws that could join the one before (same shaders, only slot 31 changed, the vertices
+right after the other's): the census for batching the menus' quads into one draw.
+Night match, headless real time: match thread 18.3 -> 17.0 ms/frame. `LMA_HLE_SETTEX=1` (implied by
+`=2`, `=0` off): SetTexture and SetSamplerState MIN/MAGFILTER natively; `=check` runs them and the
+game's and compares every word either writes (0 mismatches in 3.7 M calls). CPU-only (headless
+deterministic, rendering off: the match thread's work), PGO builds, night: rc1 8.6, `=2` 7.6 ms/frame;
+day: 6.4 / 5.6; 20-22% fewer guest instructions a frame. Real time, quiet machine: render thread
+10.5 -> 8.2 ms with `=2`. Native blocks run only when entered at the function (a slice that ran out of
+budget resumes mid-function), and they move deterministic game time (fewer guest instructions), so
+frame dumps at the same index can differ in game state: compare `=2` with `=2`.
+The host side of `=2` was ~10% of the CPU-only night's samples (the model's flush copied a
+word at a time, the draw records sat in a hash map with two allocations each): bulk copies and an
+id-indexed ring of records (`hle_gfx::Draws`, buffers reused) took it to ~4%, half of it the native
+setters' own work (release: 7.7 -> 7.2 ms/frame; PGO, 3 rounds: night rc1 8.3, `=2` 7.3-8.2 before ->
+6.8-7.0 after; day 6.4, 5.5-5.7 -> 5.2-5.5). What D3D guest code remains (3.6%) is mostly the render-state setters 0x8233ae48..
+0x8233c08c, two-store leaf functions the recompiler emits as one multi-entry host function, reached
+through `rec::call`: call shape, for the recompiler (#145), not more hooks.
+The effect framework natively (`LMA_HLE_COMMIT=1`, off by default until its PR lands; `=check` runs
+each function both ways from the same state and compares their writes, `=predict` is the first
+step's prediction): the effect-state commit 0x82381f68, the technique select and its setter loop
+(`LMA_HLE_SELECT_LOOP=0` leaves the loop to the game), set-parameter and its setters, the matrix
+multiply and matrix-array set, the mesh tangent frames (`hle_mesh.rs`, `LMA_HLE_MESH=0` off), the
+material state-block apply (`hle_material.rs`, `LMA_HLE_MATERIAL=0` off) and the frustum test with
+its transform (`hle_cull.rs`, `LMA_HLE_CULL=0` off), SetPixelShader / SetVertexShader
+(`hle_shader.rs`, `LMA_HLE_SHADER=0` off) and the CRT's strncpy (`hle_crt.rs`, `LMA_HLE_CRT=0` off). `LMA_HLE_LOOP_COUNT=1` counts the setter loop's
+targets (lma-cli prints them at exit). Night match, headless deterministic: 28.4 -> 3.34 M host
+cycles a frame; the modules and what is left are in `docs/NATIVE_GAME.md`.
 
 Native player overall (#595, on by default, `LMA_NATIVE_OVERALL=0` off): the day update's top guest
 function is a player's overall (0x8211f4c8: the role 0x8211be88, then 13 ratings x the role's weights
@@ -481,8 +540,13 @@ same frame (a band resolved twice in a frame is composed from both snapshots lat
   - `audio_check.py` (an `LMA_XMA_DUMP` run vs ffmpeg), `audio_glitch.py` (gaps, loops, clipping
     in an `LMA_AUDIO_DUMP` WAV).
   - `tex_compare.py` (`LMA_TEX_LOG` runs), `flash_detect.py` (one-frame flashes in an
-    `LMA_FRAME_DIR` dump; `--selftest`).
+    `LMA_FRAME_DIR` or `LMA_FRAMES` dump).
   - `pgo_build.py` (profile-guided play builds), `ppcdis.py` (read guest loops).
+  - `[tune]` (#870): `tune_audit.py` (who reads each data entry), `native_progress.py` (NATIVE_GAME.md's %);
+    checking a key end to end: HANDOFF, 'Mac, 29 Oct: the transfer negotiation map'.
+  - Dispatch: `LMA_CALL_TARGETS=1` (lma-cli) counts indirect calls (`bctrl` only) by (site,
+    target) and prints the top 40; #791 makes the cross-part calls direct. adv6 + 5 G: 6.45 M,
+    95% at 6 pairs, under 0.3% of the run (#145, 29 Oct).
   - `xiso.py`, `god.py` (extract the disc or a Games-on-Demand copy), `make_stub_bank.py`
     (stand-in sound bank for an incomplete rip).
   - `lma_db.py`, `lma_edit.py` (the database; reference only, `lma-cli db-export`/`db-import`
@@ -614,6 +678,13 @@ same frame (a band resolved twice in a frame is composed from both snapshots lat
   each day in turn, only Player 1 can save the career, and a two-player save asks Player 2 for
   START again when loaded. The live script drives another port after `port N`; recordings
   journal port 1 only.
+  Headless (#693): `tools/inputs/coop_newgame.txt` drives a vanilla two-player new game from boot
+  to the day-1 hub (`LMA_DETERMINISTIC=1 LMA_NORENDER=1 LMA_INPUT="$(cat tools/inputs/coop_newgame.txt)"
+  lma-cli run <xex> 110000000000`): new game, two players, Player 1 (port 1) sets up
+  Middlesbrough, Player 2 presses START on port 2 and sets up Wigan, full season. The same script
+  replayed from boot gives a byte-identical state to a run stepped through save states. Times are
+  in millions of instructions; a press during a menu's opening transition is dropped, so presses
+  sit ~1 G after a screen appears and 2.5 G apart.
 - **Launcher** (#4): `lma-app` with no arguments shows a launcher (Continue from
   `states/quick.state`, New boot, a save state, the mod space, windowed / fullscreen) and runs
   the game folder remembered from the last run that was given a path (config file:
@@ -930,7 +1001,9 @@ Shape of the generated code (#6 rework), each switch read by `lma-recomp` when i
   functions with the interpreter's exact semantics), helpers get the locals they read stored
   before and the ones they write reloaded after, and every exit (the budget checks between
   leaders, the tail) stores back what was written, so `Cpu` is exact wherever anything else
-  can look (dispatcher, calls, helpers, the interpreter, save states). Budget counts, check
+  can look (dispatcher, calls, helpers, the interpreter, save states). Traps (twi/tdi, the
+  divide-by-zero checks) test their condition on the locals and store them only when one fires
+  (1,588 sites in the parts). Budget counts, check
   points and the schedule are unchanged. Property tests pin the IR to the interpreter: nothing
   outside an op's defs changes and nothing outside its uses matters
   (`ir::tests::ops_touch_what_the_interpreter_touches`), and the native evaluator leaves the

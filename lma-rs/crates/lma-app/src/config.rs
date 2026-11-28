@@ -11,6 +11,7 @@
 //! turbo_until = 4700      # intro in turbo up to 4700 M instructions; 0 off
 //! status_line = false     # the fps/debug line at the top (F2 toggles it; off unless chosen)
 //! battery_saver = "on-battery"  # draw every 2nd frame: "off", "on-battery" (default), "always"
+//! picture = "stretch"    # the 16:9 picture in any window: "stretch" (default), "fit" (bars), "fill" (edges cut)
 //!
 //! [keys]                  # keyboard rebinding, see keys.rs
 //! A = ["Enter", "J"]
@@ -63,6 +64,45 @@ pub struct Config {
     /// `LMA_RES_SCALE` wins, #797).
     #[serde(default)]
     pub render_scale: Option<u32>,
+    /// How the game's 16:9 picture fills a window of another shape (F2's Picture; None: stretch).
+    #[serde(default)]
+    pub picture: Option<Picture>,
+}
+
+/// How the 16:9 picture fills the window (F2's Picture), at any window size: a phone's 19.5:9,
+/// an iPad's 4:3, a resized Mac window.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Picture {
+    /// The whole picture, as large as the window allows: bars only on the window's longer side.
+    Fit,
+    /// The whole window, no bars: the picture's edges past the window are cut off.
+    Fill,
+    /// The whole window and the whole picture, stretched to the window's shape (the default:
+    /// the maintainer, 3 Nov, no bars on a phone or an iPad, and no menu cut off).
+    #[default]
+    Stretch,
+}
+
+impl Picture {
+    pub const ALL: [Picture; 3] = [Picture::Fit, Picture::Fill, Picture::Stretch];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Picture::Fit => "fit (whole picture)",
+            Picture::Fill => "fill (no bars, edges cut)",
+            Picture::Stretch => "stretch (no bars)",
+        }
+    }
+
+    /// The 2D camera's scaling for a `w` x `h` picture: the world area the window shows.
+    pub fn scaling(self, w: f32, h: f32) -> bevy::camera::ScalingMode {
+        match self {
+            Picture::Fit => bevy::camera::ScalingMode::AutoMin { min_width: w, min_height: h },
+            Picture::Fill => bevy::camera::ScalingMode::AutoMax { max_width: w, max_height: h },
+            Picture::Stretch => bevy::camera::ScalingMode::Fixed { width: w, height: h },
+        }
+    }
 }
 
 /// The battery saver (F2): while it is on, the game draws every second frame (30 a second; the
@@ -119,6 +159,10 @@ impl Config {
 
     pub fn battery_saver(&self) -> BatterySaver {
         self.battery_saver.unwrap_or_default()
+    }
+
+    pub fn picture(&self) -> Picture {
+        self.picture.unwrap_or_default()
     }
 
     pub fn render_scale(&self) -> u32 {
@@ -201,7 +245,7 @@ mod tests {
         let path = dir.join("lma-rs").join("config.toml");
         assert_eq!(Config::load_from(&path), Config::default(), "no file: defaults");
         let keys = [("A".to_string(), vec!["Enter".to_string(), "J".to_string()])].into();
-        let c = Config { game_dir: Some(PathBuf::from("/games/LMA_full")), fullscreen: true, mod_space: Some("2025-26".into()), render_every: Some(2), turbo_until: Some(0), keys, status_line: true, vsync: Some(false), window_size: Some([1920, 1080]), volume: Some(40), coop: Some("shared_pad".into()), battery_saver: Some(BatterySaver::Always), render_scale: Some(2) };
+        let c = Config { game_dir: Some(PathBuf::from("/games/LMA_full")), fullscreen: true, mod_space: Some("2025-26".into()), render_every: Some(2), turbo_until: Some(0), keys, status_line: true, vsync: Some(false), window_size: Some([1920, 1080]), volume: Some(40), coop: Some("shared_pad".into()), battery_saver: Some(BatterySaver::Always), render_scale: Some(2), picture: Some(Picture::Fill) };
         c.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), c);
         // a file from before `fullscreen` (or `status_line`) existed still loads, the line hidden
@@ -230,6 +274,21 @@ mod tests {
         assert_eq!(BatterySaver::default(), OnBattery);
         let s = toml::to_string(&Config { battery_saver: Some(OnBattery), ..Default::default() }).unwrap();
         assert!(s.contains("battery_saver = \"on-battery\""), "{s}");
+    }
+
+    /// A hand-edited file can't push the settings out of range: volume at most 100, the render scale
+    /// 1..=3 (0 or 9 written by hand); a game folder given on the command line means its default.xex.
+    #[test]
+    fn hand_edited_values_are_clamped_and_a_folder_argument_finds_its_xex() {
+        let c = Config { volume: Some(250), render_scale: Some(0), ..Default::default() };
+        assert_eq!((c.volume(), c.render_scale()), (100, 1));
+        assert_eq!(Config { render_scale: Some(9), ..Default::default() }.render_scale(), RENDER_SCALE_MAX);
+        let dir = std::env::temp_dir().join(format!("lma-config-arg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (xex, save) = resolve_xex(Some(dir.to_str().unwrap()), &Config::default(), "fallback.xex");
+        assert_eq!(xex, dir.join("default.xex"));
+        assert_eq!(save.unwrap().game_dir, Some(std::fs::canonicalize(&dir).unwrap()));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

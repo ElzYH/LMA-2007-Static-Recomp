@@ -17,13 +17,27 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def span_seconds(rec):
-    """Seconds between the first and last recorded event (1 M tick = 20 ms of guest time)."""
+    """Seconds between the first and last recorded event (times are in millions of guest instructions, 20 ms each)."""
     ats = []
     for line in open(rec):
         line = line.split('#', 1)[0].strip()
         if line:
             ats.append(int(line.split(':')[0]))
     return (max(ats) - min(ats)) * 0.02 if ats else 0.0
+
+
+def replay_env(rec, environ):
+    """lma-app's environment for replaying `rec`: exact (LMA_REPLAY) when it has a real-time journal
+    (#108), else its presses in real time from its start state; never deterministic or recording."""
+    if os.path.exists(rec + '.journal'):
+        env = {**environ, 'LMA_REPLAY': rec, 'LMA_INPUT_LIVE': '1'}
+        env.pop('LMA_LOAD', None)
+        env.pop('LMA_INPUT', None)
+    else:
+        env = {**environ, 'LMA_LOAD': rec + '.state', 'LMA_INPUT': '@' + rec, 'LMA_INPUT_LIVE': '1'}
+    env.pop('LMA_DETERMINISTIC', None)
+    env.pop('LMA_RECORD', None)
+    return env
 
 
 def replay(rec, args):
@@ -35,15 +49,7 @@ def replay(rec, args):
         print(f'{name}: FAIL (no start state {state})')
         return False
     seconds = span_seconds(rec) + args.extra
-    if os.path.exists(rec + '.journal'):
-        # recorded with a real-time journal (#108): an exact replay
-        env = {**os.environ, 'LMA_REPLAY': rec, 'LMA_INPUT_LIVE': '1'}
-        env.pop('LMA_LOAD', None)
-        env.pop('LMA_INPUT', None)
-    else:
-        env = {**os.environ, 'LMA_LOAD': state, 'LMA_INPUT': '@' + rec, 'LMA_INPUT_LIVE': '1'}
-    env.pop('LMA_DETERMINISTIC', None)
-    env.pop('LMA_RECORD', None)
+    env = replay_env(rec, os.environ)
     log = open(os.path.join(out, 'app.log'), 'w')
     app = subprocess.Popen([args.app, args.xex], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                            stderr=log, text=True, bufsize=1)

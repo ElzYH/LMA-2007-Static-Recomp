@@ -187,10 +187,11 @@ pub fn frame_tick(frame: u64) {
             let d = |c: Cat| (now.1[c as usize] - before[c as usize]) as f64 / 1e6;
             let n = |c: Cat| now.1[c as usize] - before[c as usize];
             eprintln!(
-                "slow frame {frame}: {ms:.1} ms | guest {:.1}, CP {:.1} (present wait {:.1}, resolve wait {:.1}, drain {:.1}), sleep {:.1} | render busy {:.1} (GPU waits {:.1}: textures {:.1}, vertices {:.1}), {} draws, {} batches, {} setup misses | pipelines {:.1}, textures {:.1}, flushes {:.1}, landings {:.1}, resolves {:.1}, presents {:.1}",
+                "slow frame {frame}: {ms:.1} ms | guest {:.1}, CP {:.1} (present wait {:.1}, resolve wait {:.1}, drain {:.1}), sleep {:.1} | render busy {:.1} (GPU waits {:.1}: textures {:.1}, vertices {:.1}), {} draws, {} batches, {} setup misses | pipelines {:.1}, textures {:.1}, flushes {:.1}, landings {:.1}, resolves {:.1}, presents {:.1} | ps setup {:.1} (textures inside), vwin {:.1}, consts {:.1}, record {:.1}, CPU transform {:.1}",
                 d(Cat::Slice) - d(Cat::Kernel), d(Cat::Cp), d(Cat::WaitPresent), d(Cat::WaitResolve), d(Cat::WaitDrain), d(Cat::Sleep),
                 d(Cat::RenderBusy), d(Cat::GpuWait), d(Cat::GpuWaitTex), d(Cat::GpuWaitVerts), n(Cat::RenderDraws), n(Cat::Flushes), n(Cat::SetupMiss),
                 d(Cat::RtPipeline), d(Cat::RtTexture), d(Cat::RtFlush), d(Cat::RtLand), d(Cat::RtResolve), d(Cat::RtPresent),
+                d(Cat::RtPsSetup), d(Cat::RtVwin), d(Cat::RtConsts), d(Cat::RtRecord), d(Cat::RtTransform),
             );
             if crate::raster::tex_stats_on() {
                 let s: Vec<String> = crate::raster::tex_stats_take().iter().take(6).map(|(f, n, px, ns)| format!("fmt {f}: {n} x, {:.0} K texels, {:.1} ms", *px as f64 / 1e3, *ns as f64 / 1e6)).collect();
@@ -214,7 +215,7 @@ pub fn report(before: &[u64; N], now: &[u64; N], frames: u64, wall: f64) -> Stri
     format!(
         "profile: {frames} guest frames, {frame:.1} ms/frame | game thread: guest code {:.1}, kernel {:.1}, CP {:.1} (CP thread wait {:.1}) \
          (waits: present {:.1}, resolve {:.1}, drain {:.1}), sleep {:.1}, XMA {:.1}, other {:.1} | render thread: busy {:.1} \
-         (GPU waits {:.1}, of which present {:.1}, textures {:.1}, vertices {:.1}), idle {:.1}, CPU transform {:.1}, ps setup {:.1}, vwin {:.1}, consts {:.1}, record {:.1}, {:.0} draws in {:.0} batches ({:.0} bind groups), {:.2} us/draw, setup misses {:.0}% (refreshed {:.0}%, re-validated {:.0}% in {:.1} ms of which decoded {:.1} ms, kept by the write watch {:.0}%), new float sets {:.0}%, uploads {:.0} KB, landings {:.0} KB | CP runs {:.0}/frame, {:.0}% blocked ({:.0}% on the render thread) | \
+         (GPU waits {:.1}, of which present {:.1}, textures {:.1}, vertices {:.1}), idle {:.1}, flush {:.1}, resolve {:.1}, land {:.1}, CPU transform {:.1}, ps setup {:.1}, vwin {:.1}, consts {:.1}, record {:.1}, {:.0} draws in {:.0} batches ({:.0} bind groups), {:.2} us/draw, setup misses {:.0}% (refreshed {:.0}%, re-validated {:.0}% in {:.1} ms of which decoded {:.1} ms, kept by the write watch {:.0}%), new float sets {:.0}%, uploads {:.0} KB, landings {:.0} KB | CP runs {:.0}/frame, {:.0}% blocked ({:.0}% on the render thread) | \
          interrupts: render thread {:.1} (its commands {:.1}, then GPU/read-backs), queued {:.1}, handler {:.1}",
         ms(Cat::Slice) - ms(Cat::Kernel),
         ms(Cat::Kernel),
@@ -232,6 +233,9 @@ pub fn report(before: &[u64; N], now: &[u64; N], frames: u64, wall: f64) -> Stri
         ms(Cat::GpuWaitTex),
         ms(Cat::GpuWaitVerts),
         frame - ms(Cat::RenderBusy),
+        ms(Cat::RtFlush),
+        ms(Cat::RtResolve),
+        ms(Cat::RtLand),
         ms(Cat::RtTransform),
         ms(Cat::RtPsSetup),
         ms(Cat::RtVwin),

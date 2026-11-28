@@ -185,6 +185,28 @@ pub fn frame_stats(swaps: &[std::time::Instant]) -> Option<(usize, f64, f64, f64
     Some((dt.len(), dt.len() as f64 / total, 1.0 / p99, dt[dt.len() - 1] * 1000.0))
 }
 
+/// The `n` longest swap intervals, longest first: (ms, the swap it follows, seconds from the first swap).
+pub fn longest_gaps(swaps: &[std::time::Instant], n: usize) -> Vec<(f64, usize, f64)> {
+    let mut gaps: Vec<(f64, usize)> = swaps.windows(2).enumerate().map(|(i, w)| ((w[1] - w[0]).as_secs_f64(), i)).collect();
+    gaps.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    gaps.into_iter().take(n).map(|(g, i)| (g * 1000.0, i, (swaps[i] - swaps[0]).as_secs_f64())).collect()
+}
+
+/// Upper edges (ms) of `frame_histogram`'s buckets: on time at 60 Hz, up to one and two missed
+/// vsyncs, then the stalls a player sees. The last bucket is everything longer.
+pub const FRAME_BUCKETS_MS: [f64; 5] = [17.5, 25.0, 34.0, 50.0, 100.0];
+
+/// How many swap intervals fall in each `FRAME_BUCKETS_MS` bucket (one more for the rest): tells
+/// a 1% low made of a few long stalls from one made of many slightly late frames.
+pub fn frame_histogram(swaps: &[std::time::Instant]) -> [usize; FRAME_BUCKETS_MS.len() + 1] {
+    let mut h = [0; FRAME_BUCKETS_MS.len() + 1];
+    for w in swaps.windows(2) {
+        let ms = (w[1] - w[0]).as_secs_f64() * 1000.0;
+        h[FRAME_BUCKETS_MS.iter().position(|&e| ms < e).unwrap_or(FRAME_BUCKETS_MS.len())] += 1;
+    }
+    h
+}
+
 #[derive(Default, Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Stats {
     pub packets: u64,
@@ -259,6 +281,9 @@ pub struct Gpu {
     pub vs: Option<(u32, Arc<Vec<u32>>)>,
     /// PM4_IM_LOAD's shader words, read in one go (reused).
     im_words: Vec<u32>,
+    /// LMA_HLE_LOG=1 (#171): [auto-index native draws, ones that could join the one before], and
+    /// the one before's (VS, PS, primitive, the fetch address that would continue it).
+    merge_census: Option<([u64; 2], Option<(Option<u32>, Option<u32>, u32, u32)>)>,
     /// Bulk register writes: the words (reused) and their big-endian MMIO mirror.
     cp_words: Vec<u32>,
     cp_be: Vec<u32>,
@@ -292,6 +317,9 @@ pub struct Gpu {
     /// The ring's write pointer as published by the game thread when it started this run on the
     /// command-processor thread (`crate::cp_thread`); None: read it from guest memory.
     pub wptr_snapshot: Option<u32>,
+    /// LMA_HLE_D3D=check (#171 M2): the device-shadow snapshots of hooked draws, checked at their
+    /// draw packets.
+    pub hle_check: Option<crate::hle_gfx::Check>,
     async_fence_env: Option<bool>,
     async_fence: bool,
     /// Asynchronous fences: (ticket, address, value) writes that land once the GPU work
@@ -339,6 +367,7 @@ impl Default for Gpu {
             blocked: false,
             vs: None,
             im_words: Vec::new(),
+            merge_census: (std::env::var("LMA_HLE_LOG").as_deref() == Ok("1")).then(|| ([0; 2], None)),
             cp_words: Vec::new(),
             cp_be: Vec::new(),
             ps: None,
@@ -357,6 +386,7 @@ impl Default for Gpu {
             swap_times: Vec::new(),
             realtime: false,
             wptr_snapshot: None,
+            hle_check: None,
             async_fence_env: std::env::var("LMA_ASYNC_FENCE").ok().map(|v| v != "0"),
             async_fence: false,
             deferred: std::collections::VecDeque::new(),
@@ -616,6 +646,12 @@ impl Gpu {
         }
     }
 
+    /// Before a save state: the resolves HLE kept on the GPU land in guest memory as they would
+    /// without HLE (#1029), so the state has them.
+    pub fn land_kept(&mut self, mem: &mut impl CpMem) {
+        self.renderer.land_kept(mem);
+    }
+
     /// Run the command stream (indirect buffers first, then the ring up to the write pointer).
     /// Make every GPU write to guest memory submitted so far visible, fence writes included
     /// (e.g. before a save state).
@@ -797,6 +833,7 @@ impl Gpu {
     fn execute_packet(&mut self, mem: &mut impl CpMem, r: &mut Reader) -> Step {
         let start = r.pos;
         let addr = r.base + (if r.size_dw != 0 { start % r.size_dw } else { start }) * 4;
+        let packet_addr = addr; // (some arms shadow `addr`)
         let header = r.read(mem);
         if self.history.len() == 40 {
             self.history.pop_front();
@@ -807,6 +844,9 @@ impl Gpu {
             0 => {
                 let count = ((header >> 16) & 0x3FFF) + 1;
                 let base = (header & 0x7FFF) as usize;
+                if let Some(c) = self.hle_check.as_mut() {
+                    c.const_write(0, base as u32, count, addr, 0);
+                }
                 if (header >> 15) & 1 == 1 {
                     for _ in 0..count {
                         let v = r.read(mem);
@@ -996,6 +1036,11 @@ impl Gpu {
                         self.skipped = Skipped::default();
                         self.forced = false;
                         self.stats.frames += 1;
+                        if let Some(n) = crate::hle_gfx::NATIVE.lock().unwrap().as_mut() {
+                            n.frame = self.stats.frames;
+                            let frames = n.frame;
+                            n.draws.drop_before(frames.saturating_sub(2));
+                        }
                         self.seam_swap();
                         crate::threaded::GUEST_FRAME.store(self.stats.frames, std::sync::atomic::Ordering::Relaxed);
                         crate::prof::frame_tick(self.stats.frames);
@@ -1038,58 +1083,17 @@ impl Gpu {
                         if (init >> 6) & 3 == 0 {
                             base = r.read(mem);
                             size = r.read(mem);
-                            // index buffer size dword: count in the low bits, endian swap in bits 30-31
-                            self.regs[0x21FB] = size;
-                            self.mark(0x21FB);
                         }
-                        self.regs[0x21FC] = init;
-                        self.mark(0x21FC);
-                        if self.capturing() {
-                            self.record_draw(init, base, size);
+                        if let Some(c) = self.hle_check.as_mut() {
+                            let none = Arc::new(Vec::new());
+                            let (vs, ps) = (self.vs.as_ref().map_or(&none, |v| &v.1), self.ps.as_ref().map_or(&none, |v| &v.1));
+                            c.draw(addr, init, &self.regs, vs, ps, self.stats.frames);
+                            let (va, pa) = (self.vs.as_ref().map_or(0, |v| v.0), self.ps.as_ref().map_or(0, |v| v.0));
+                            c.find_shaders(mem, addr, va, pa);
+                            let (vn, pn) = (self.vs.as_ref().map_or(0, |v| v.1.len() as u32), self.ps.as_ref().map_or(0, |v| v.1.len() as u32));
+                            c.check_candidates(addr, (va, vn), (pa, pn), base, init, size);
                         }
-                        if self.capturing() && !self.renderer.debugging() {
-                            self.renderer.start_debug();
-                        }
-                        if !self.capturing() {
-                            if let Some(d) = self.renderer.take_debug() {
-                                self.capture.extend(d);
-                            }
-                        }
-                        let vs = self.vs.as_ref().map(|v| v.1.clone()).unwrap_or_default(); // Arc clones
-                        let ps = self.ps.as_ref().map(|v| v.1.clone()).unwrap_or_default();
-                        let target = self.resolve_target();
-                        let frame = self.stats.frames;
-                        // only a per-frame resolve target (resolved in every one of the last frames,
-                        // allowing double-buffered gaps: shadow maps, bloom, the front buffer) may
-                        // be skipped. Anything else is content the game builds and keeps, possibly
-                        // over several frames through the same target, and may read back on the
-                        // CPU: LMA builds the shirt backs that way (Xenia's compatibility report
-                        // #914: "requires readback_resolve to render back of the shirts"), and a
-                        // skipped resolve left them white.
-                        let new_target = target.is_some_and(|t| {
-                            let run = self.resolve_seen.get(&t).copied().filter(|&(_, last)| frame - last <= 2);
-                            let first = run.map_or(frame, |(first, _)| first);
-                            self.resolve_seen.insert(t, (first, frame));
-                            frame - first < RESOLVE_RECENT
-                        });
-                        if self.render && !vs.is_empty() && !self.forced && self.stats.frames % self.render_every.max(1) != 0 {
-                            // A skipped frame. Its resolves into textures the last rendered frame also
-                            // made (shadow maps, bloom, the front buffer) are redone every frame, but
-                            // a new one is content the game makes once and keeps (player faces and
-                            // kits composited while a match loads): skipping it left them black. Then
-                            // the frame is rendered after all, its draws so far replayed.
-                            if new_target {
-                                self.replay_skipped(mem);
-                                self.forced = true;
-                            } else {
-                                self.log_skipped(init, base, vs.clone(), ps.clone());
-                            }
-                        }
-                        if self.render && (self.forced || self.stats.frames % self.render_every.max(1) == 0) && !vs.is_empty() {
-                            self.flush_dirty();
-                            self.seam_draw(mem, &vs, header & 1 == 1);
-                            self.renderer.draw(&self.regs, mem, init, base, &vs[..], &ps[..]);
-                        }
+                        self.draw_now(mem, init, base, size, header & 1 == 1);
                         if let Some(w) = tile_woff {
                             self.regs[PA_SC_WINDOW_OFFSET] = w;
                             self.mark(PA_SC_WINDOW_OFFSET);
@@ -1124,6 +1128,9 @@ impl Gpu {
                     }
                     PM4_SET_CONSTANT | PM4_SET_CONSTANT2 => {
                         let base = const_base(r.read(mem));
+                        if let Some(c) = self.hle_check.as_mut() {
+                            c.const_write(op, base as u32, count - 1, packet_addr, 0);
+                        }
                         self.write_registers_from(mem, r, base, count - 1);
                     }
                     PM4_LOAD_ALU_CONSTANT => {
@@ -1133,6 +1140,9 @@ impl Gpu {
                         let offset_type = r.read(mem);
                         let dwords = r.read(mem) & 0xFFF;
                         let base = const_base(offset_type);
+                        if let Some(c) = self.hle_check.as_mut() {
+                            c.const_write(op, base as u32, dwords, packet_addr, addr);
+                        }
                         let mut words = std::mem::take(&mut self.cp_words);
                         if dwords > 0 && phys(addr + (dwords - 1) * 4) == phys(addr) + (dwords - 1) * 4 {
                             // one bulk read (the range doesn't wrap the physical window)
@@ -1149,6 +1159,22 @@ impl Gpu {
                         let index = (r.read(mem) & 0xFFFF) as usize;
                         self.write_registers_from(mem, r, index, count - 1);
                     }
+                    PM4_NOP if count >= 3 => {
+                        // a message from the HLE hooks (`hooks::hle_packet_mem`), in stream order with the draws
+                        if r.read(mem) == crate::hooks::HLE_MAGIC {
+                            match r.read(mem) {
+                                crate::hooks::HLE_RESOLVE_DEST if count >= 4 => {
+                                    let (lo, hi) = (r.read(mem), r.read(mem));
+                                    self.renderer.resolve_dest(lo, hi);
+                                }
+                                crate::hooks::HLE_DRAW => {
+                                    let id = r.read(mem);
+                                    self.hle_draw(mem, id);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     PM4_ME_INIT | PM4_NOP | PM4_EVENT_WRITE => {}
                     _ => {
                         if self.log.len() < 50 {
@@ -1161,6 +1187,183 @@ impl Gpu {
             }
         }
         Step::Ok
+    }
+
+    /// A draw packet's work once it is read (DRAW_INDX / DRAW_INDX_2: the VGT_DRAW_INITIATOR `init`,
+    /// the index buffer `base` and `size` dwords): the register file's draw registers, captures, the
+    /// frame skip and the backend's draw. Also the entry for draws that arrive without a packet
+    /// (HLE D3D, #171).
+    pub fn draw_now(&mut self, mem: &mut impl CpMem, init: u32, base: u32, size: u32, predicated: bool) {
+        if (init >> 6) & 3 == 0 {
+            // index buffer size dword: count in the low bits, endian swap in bits 30-31
+            self.regs[0x21FB] = size;
+            self.mark(0x21FB);
+        }
+        self.regs[0x21FC] = init;
+        self.mark(0x21FC);
+        if self.capturing() {
+            self.record_draw(init, base, size);
+        }
+        if self.capturing() && !self.renderer.debugging() {
+            self.renderer.start_debug();
+        }
+        if !self.capturing() {
+            if let Some(d) = self.renderer.take_debug() {
+                self.capture.extend(d);
+            }
+        }
+        let vs = self.vs.as_ref().map(|v| v.1.clone()).unwrap_or_default(); // Arc clones
+        let ps = self.ps.as_ref().map(|v| v.1.clone()).unwrap_or_default();
+        let target = self.resolve_target();
+        let frame = self.stats.frames;
+        // only a per-frame resolve target (resolved in every one of the last frames,
+        // allowing double-buffered gaps: shadow maps, bloom, the front buffer) may
+        // be skipped. Anything else is content the game builds and keeps, possibly
+        // over several frames through the same target, and may read back on the
+        // CPU: LMA builds the shirt backs that way (Xenia's compatibility report
+        // #914: "requires readback_resolve to render back of the shirts"), and a
+        // skipped resolve left them white.
+        let new_target = target.is_some_and(|t| {
+            let run = self.resolve_seen.get(&t).copied().filter(|&(_, last)| frame - last <= 2);
+            let first = run.map_or(frame, |(first, _)| first);
+            self.resolve_seen.insert(t, (first, frame));
+            frame - first < RESOLVE_RECENT
+        });
+        if self.render && !vs.is_empty() && !self.forced && self.stats.frames % self.render_every.max(1) != 0 {
+            // A skipped frame. Its resolves into textures the last rendered frame also
+            // made (shadow maps, bloom, the front buffer) are redone every frame, but
+            // a new one is content the game makes once and keeps (player faces and
+            // kits composited while a match loads): skipping it left them black. Then
+            // the frame is rendered after all, its draws so far replayed.
+            if new_target {
+                self.replay_skipped(mem);
+                self.forced = true;
+            } else {
+                self.log_skipped(init, base, vs.clone(), ps.clone());
+            }
+        }
+        if self.render && (self.forced || self.stats.frames % self.render_every.max(1) == 0) && !vs.is_empty() {
+            self.flush_dirty();
+            self.seam_draw(mem, &vs, predicated);
+            self.renderer.draw(&self.regs, mem, init, base, &vs[..], &ps[..]);
+        }
+    }
+
+    /// The host draw record `id` (`hooks::HLE_DRAW`): its registers, its shaders bound as IM_LOAD
+    /// binds them, then the draw. Kept for the frame's other tiling passes.
+    fn hle_draw(&mut self, mem: &mut impl CpMem, id: u32) {
+        let Some(d) = crate::hle_gfx::NATIVE.lock().unwrap().as_mut().and_then(|n| n.draws.take(id)) else {
+            if self.log.len() < 50 {
+                self.log.push(format!("HLE draw {id} not recorded"));
+            }
+            return;
+        };
+        if self.merge_census.is_some() {
+            self.census_merge(&d);
+        }
+        // in runs of consecutive registers, as the packets wrote them (bulk mirror and dirty marks)
+        let mut at = 0;
+        for &(base, n) in &d.runs {
+            let vals = &d.vals[at..at + n as usize];
+            if base >= 0x4000 && base as usize + vals.len() <= REG_COUNT {
+                // shader and fetch constants: the register file and dirty marks only; the guest never
+                // reads them back through MMIO, and they are most of a record's words
+                // only the 64-register blocks whose words changed: most constant words a record
+                // carries are what the register file already holds (85.7% on the night match, #171),
+                // and a mark re-uploads its block
+                let b0 = base as usize;
+                let mut i = 0;
+                while i < vals.len() {
+                    let j = ((b0 + i) / 64 * 64 + 64 - b0).min(vals.len());
+                    if self.regs[b0 + i..b0 + j] != vals[i..j] {
+                        self.regs[b0 + i..b0 + j].copy_from_slice(&vals[i..j]);
+                        self.mark(b0 + i);
+                    }
+                    i = j;
+                }
+            } else {
+                self.write_registers(mem, base as usize, vals);
+            }
+            at += n as usize;
+        }
+        if let Some((copy, rect)) = d.resolve {
+            // a native Resolve: its copy registers, the copy (each tiling pass's window offset and
+            // scissor clip it, as a copy draw's quad), then CONTROL and DEST_INFO back to 0 as the
+            // runtime's Resolve leaves them
+            self.write_registers(mem, 0x2318, &copy);
+            // the window scissor the runtime's Resolve sets for its copy draw: the quad (rounded up
+            // to 8), not the game's (a 320x180 target's copy covers 184 rows; native Resolves are
+            // untiled copies only, so no tiling pass's scissor overrides it)
+            let [x0, y0, x1, y1] = rect.map(|v| v.max(0) as u32);
+            self.write_registers(mem, 0x2081, &[x0 | y0 << 16, x1 | y1 << 16]);
+            if self.render && (self.forced || self.stats.frames % self.render_every.max(1) == 0) {
+                self.flush_dirty();
+                self.renderer.resolve_rect(&self.regs, mem, rect);
+            }
+            self.write_registers(mem, 0x2318, &[0]);
+            self.write_registers(mem, 0x231B, &[0]);
+            if let Some(n) = crate::hle_gfx::NATIVE.lock().unwrap().as_mut() {
+                n.draws.put(id, d);
+            }
+            return;
+        }
+        for (kind, sh) in [(0, d.vs), (1, d.ps)] {
+            let Some((addr, n)) = sh else { continue };
+            let bound = if kind == 0 { &self.vs } else { &self.ps };
+            // the bound shader at this address and size: microcode only changes in draws the runtime
+            // made (its vfetch patch), which `reload` reports
+            if !d.reload && !self.capturing() && bound.as_ref().is_some_and(|(a, c)| *a == addr && c.len() == n as usize) {
+                continue;
+            }
+            read_be(mem, phys(addr), n as usize, &mut self.im_words);
+            let bound = if kind == 0 { &self.vs } else { &self.ps };
+            if !bound.as_ref().is_some_and(|(a, c)| *a == addr && c[..] == self.im_words[..]) || self.capturing() {
+                let code = self.im_words.clone();
+                self.bind_shader(kind, addr, code);
+            }
+        }
+        self.stats.draws += 1;
+        self.draw_now(mem, d.init, d.index_base, d.index_size, true);
+        if let Some(n) = crate::hle_gfx::NATIVE.lock().unwrap().as_mut() {
+            n.draws.put(id, d);
+        }
+    }
+
+    /// LMA_HLE_LOG=1: whether this record could have been drawn with the one before as one draw,
+    /// for a batching design (#171): both auto-index lists (triangles, rects, quads) with the same
+    /// shaders, no register but fetch slot 31 changing, and its vertices right after the other's.
+    fn census_merge(&mut self, d: &crate::hle_gfx::HleDraw) {
+        let prim = d.init & 0x3F;
+        let list = d.resolve.is_none() && d.index_size == 0 && d.init & 0x80 != 0 && matches!(prim, 4 | 8 | 0xD);
+        let mut only_slot31 = !d.reload;
+        let (mut fetch, mut size) = (None, None);
+        let mut at = 0;
+        for &(base, n) in &d.runs {
+            for (k, &v) in d.vals[at..at + n as usize].iter().enumerate() {
+                let reg = base as usize + k;
+                match reg {
+                    0x48BE => fetch = Some(v & !3),
+                    0x48BF => size = Some(v & 0x3FF_FFFC),
+                    0x48BA..=0x48BD => {}
+                    _ => only_slot31 &= reg < REG_COUNT && self.regs[reg] == v,
+                }
+            }
+            at += n as usize;
+        }
+        let Some((counts, prev)) = self.merge_census.as_mut() else { return };
+        let (vs, ps) = (d.vs.map(|s| s.0), d.ps.map(|s| s.0));
+        let joins = list && only_slot31 && fetch.is_some() && *prev == Some((vs, ps, prim, fetch.unwrap()));
+        if list {
+            counts[0] += 1;
+            counts[1] += joins as u64;
+        }
+        *prev = match (list, fetch, size) {
+            (true, Some(f), Some(s)) => Some((vs, ps, prim, (f + s + 0xF) & !0xF)),
+            _ => None,
+        };
+        if list && counts[0] % (1 << 15) == 0 {
+            eprintln!("HLE merge census: {} auto-index list draws, {} could join the one before", counts[0], counts[1]);
+        }
     }
 
     fn capturing(&self) -> bool {
@@ -1355,6 +1558,217 @@ impl Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The longest gaps come longest first with their swap index and offset; the histogram puts each
+    /// interval in its bucket (edges belong to the bucket above) and the rest past 100 ms in the last.
+    #[test]
+    fn frame_gaps_and_histogram() {
+        let t0 = std::time::Instant::now();
+        let ms = |v: &[u64]| {
+            let mut t = t0;
+            let mut s = vec![t];
+            for &d in v {
+                t += std::time::Duration::from_millis(d);
+                s.push(t);
+            }
+            s
+        };
+        let s = ms(&[16, 17, 40, 16, 120, 25, 16, 34]);
+        let g = longest_gaps(&s, 3);
+        assert_eq!(g.iter().map(|x| (x.0.round() as u64, x.1)).collect::<Vec<_>>(), vec![(120, 4), (40, 2), (34, 7)]);
+        assert!((g[0].2 - 0.089).abs() < 1e-9, "{g:?}"); // swap 4 is 16+17+40+16 ms after the first
+        assert_eq!(longest_gaps(&s, 99).len(), 8);
+        assert_eq!(frame_histogram(&s), [4, 0, 1, 2, 0, 1]); // 25 and 34 sit on edges: the bucket above
+        assert!(longest_gaps(&s[..1], 3).is_empty());
+        assert_eq!(frame_histogram(&s[..1]), [0; 6]);
+    }
+
+
+    /// Records `resolve_dest` calls; everything else does nothing.
+    #[derive(Default)]
+    struct Dests(std::sync::Arc<std::sync::Mutex<Vec<(u32, u32)>>>);
+
+    impl crate::backend::RenderBackend for Dests {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+        fn draw(&mut self, regs: &[u32], _: &mut dyn crate::backend::GuestMem, init: u32, _: u32, vs: &[u32], _: &[u32]) {
+            // a draw: (its VGT_DRAW_INITIATOR, RB_SURFACE_INFO) with the vertex shader's first word on top
+            self.0.lock().unwrap().push((init | vs.first().copied().unwrap_or(0) << 24, regs[0x2000]));
+        }
+        fn present(&mut self, _: &[u32], _: &mut dyn crate::backend::GuestMem, _: u32, _: u32, _: u32) -> Option<crate::backend::Image> {
+            None
+        }
+        fn start_debug(&mut self) {}
+        fn take_debug(&mut self) -> Option<Vec<String>> {
+            None
+        }
+        fn debugging(&self) -> bool {
+            false
+        }
+        fn take_textures(&mut self) -> Vec<(String, u32, u32, Vec<u8>)> {
+            Vec::new()
+        }
+        fn stats(&self) -> crate::backend::BackendStats {
+            Default::default()
+        }
+        fn targets(&self) -> (Vec<crate::shader_exec::Vec4>, Vec<f32>) {
+            (Vec::new(), Vec::new())
+        }
+        fn set_targets(&mut self, _: Vec<crate::shader_exec::Vec4>, _: Vec<f32>) {}
+        fn resolve_dest(&mut self, lo: u32, hi: u32) {
+            self.0.lock().unwrap().push((lo, hi));
+        }
+        fn resolve_rect(&mut self, regs: &[u32], _: &mut dyn crate::backend::GuestMem, r: [i32; 4]) {
+            // a native Resolve: (RB_COPY_CONTROL, RB_COPY_DEST_INFO), then the rect's corners
+            let mut log = self.0.lock().unwrap();
+            log.push((regs[0x2318], regs[0x231B]));
+            log.push((r[0] as u32 | (r[1] as u32) << 16, r[2] as u32 | (r[3] as u32) << 16));
+        }
+    }
+
+    /// A host draw record (`hooks::HLE_DRAW`) is drawn at its NOP with its registers and shaders,
+    /// again on a second tiling pass; an unknown id draws nothing.
+    #[test]
+    fn hle_draw_records_are_drawn_at_their_marker() {
+        let _serial = crate::hle_gfx::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = Gpu::default();
+        let seen = Dests::default();
+        let log = seen.0.clone();
+        g.renderer = Box::new(seen);
+        let mut mem = crate::mem::Memory::new();
+        let (vs, ps) = (0x0010_0000u32, 0x0010_1000u32);
+        mem.write32(phys(vs), 0x7A);
+        mem.write32(phys(ps), 0x55);
+        // a frame no swap reaches: NATIVE is global, and another test's swaps prune old records
+        crate::hle_gfx::NATIVE.lock().unwrap().get_or_insert_with(Default::default).draws.insert(9, crate::hle_gfx::HleDraw { runs: vec![(0x2000, 1)], vals: vec![0x1401_0500], vs: Some((vs, 1)), ps: Some((ps, 1)), init: 0x0012_0004, frame: u64::MAX, ..Default::default() });
+        let marker = |id: u32| [0xC002_1000u32, crate::hooks::HLE_MAGIC, crate::hooks::HLE_DRAW, id];
+        let words: Vec<u32> = [marker(9), marker(9), marker(4)].concat();
+        for (i, w) in words.iter().enumerate() {
+            mem.write32(0x4000_1000 + 4 * i as u32, *w);
+        }
+        let mut r = Reader { base: 0x4000_1000, size_dw: 0, pos: 0, end: words.len() as u32 };
+        for _ in 0..3 {
+            g.execute_packet(&mut mem, &mut r);
+        }
+        assert_eq!(r.pos, 12);
+        let draw = (0x0012_0004 | 0x7A << 24, 0x1401_0500);
+        assert_eq!(*log.lock().unwrap(), [draw, draw]);
+        assert_eq!(g.ps.as_ref().map(|p| p.1[0]), Some(0x55));
+        assert_eq!(g.log, ["HLE draw 4 not recorded"]);
+    }
+
+    /// The merge census (#171): a quad list whose vertices follow the one before's, with the same
+    /// shaders and only fetch slot 31 changed, joins it; a gap, another register or an indexed draw
+    /// doesn't.
+    #[test]
+    fn merge_census_counts_list_draws_that_continue_the_one_before() {
+        let mut g = Gpu::default();
+        g.merge_census = Some(([0; 2], None));
+        let quad = |fetch: u32, extra: Option<(u32, u32)>| {
+            let mut runs = vec![(0x48BA, 6)];
+            let mut vals = vec![1, 0, 1, 0, fetch | 3, 0x60 | 0x1000_0002];
+            if let Some((reg, v)) = extra {
+                runs.push((reg, 1));
+                vals.push(v);
+            }
+            crate::hle_gfx::HleDraw { runs, vals, vs: Some((0x100, 8)), ps: Some((0x200, 8)), init: 4 << 16 | 0xD | 0x80, ..Default::default() }
+        };
+        g.census_merge(&quad(0x0600_0010, None));
+        g.census_merge(&quad(0x0600_0070, None)); // right after: 0x10 + 0x60
+        g.census_merge(&quad(0x0600_0100, None)); // a gap
+        g.census_merge(&quad(0x0600_0160, Some((0x2000, 5)))); // another register changes
+        let mut indexed = quad(0x0600_01C0, None);
+        indexed.index_size = 4;
+        g.census_merge(&indexed);
+        assert_eq!(g.merge_census.unwrap().0, [4, 1]);
+    }
+
+    /// A record's constants re-mark only the 64-register blocks whose words changed (#171): an
+    /// identical second record marks none, one changed word marks its own block only.
+    #[test]
+    fn hle_draw_marks_only_changed_constant_blocks() {
+        let _serial = crate::hle_gfx::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = Gpu::default();
+        g.renderer = Box::new(Dests::default());
+        let mut mem = crate::mem::Memory::new();
+        let vals: Vec<u32> = (0..128).map(|k| 0x3F80_0000 + k).collect(); // 0x4000..0x4080: two blocks
+        let put = |id: u32, vals: Vec<u32>| {
+            crate::hle_gfx::NATIVE.lock().unwrap().get_or_insert_with(Default::default).draws.insert(id, crate::hle_gfx::HleDraw { runs: vec![(0x4000, 128)], vals, frame: u64::MAX, ..Default::default() });
+        };
+        put(21, vals.clone());
+        let mut changed = vals.clone();
+        changed[70] ^= 1; // in the second block
+        put(22, vals.clone());
+        put(23, changed);
+        let marker = |id: u32| [0xC002_1000u32, crate::hooks::HLE_MAGIC, crate::hooks::HLE_DRAW, id];
+        let words: Vec<u32> = [marker(21), marker(22), marker(23)].concat();
+        for (i, w) in words.iter().enumerate() {
+            mem.write32(0x4000_1000 + 4 * i as u32, *w);
+        }
+        let mut r = Reader { base: 0x4000_1000, size_dw: 0, pos: 0, end: words.len() as u32 };
+        let bit = |g: &Gpu, reg: usize| g.reg_dirty[reg / 4096] >> ((reg / 64) % 64) & 1;
+        g.execute_packet(&mut mem, &mut r);
+        assert_eq!((bit(&g, 0x4000), bit(&g, 0x4040)), (1, 1), "first record: both blocks new");
+        assert_eq!(g.regs[0x4000..0x4080], vals[..]);
+        g.reg_dirty.iter_mut().for_each(|w| *w = 0);
+        g.execute_packet(&mut mem, &mut r);
+        assert_eq!((bit(&g, 0x4000), bit(&g, 0x4040)), (0, 0), "the same values: nothing to upload");
+        g.execute_packet(&mut mem, &mut r);
+        assert_eq!((bit(&g, 0x4000), bit(&g, 0x4040)), (0, 1), "one word changed: its block only");
+        assert_eq!(g.regs[0x4046], vals[70] ^ 1);
+    }
+
+    /// A native Resolve record (#171 M1b) reaches the backend at its marker on every tiling pass,
+    /// with its copy registers set and nothing drawn; CONTROL and DEST_INFO are 0 afterwards, as
+    /// the runtime's Resolve leaves them, and DEST_BASE and DEST_PITCH stay.
+    #[test]
+    fn hle_resolve_records_copy_at_their_marker() {
+        let _serial = crate::hle_gfx::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = Gpu::default();
+        let seen = Dests::default();
+        let log = seen.0.clone();
+        g.renderer = Box::new(seen);
+        let mut mem = crate::mem::Memory::new();
+        let copy = [0x0000_0100u32, 0x1F80_0000, 0x0000_0500, 0x0001_8007];
+        let rect = [0, 0, 1280, 720];
+        crate::hle_gfx::NATIVE.lock().unwrap().get_or_insert_with(Default::default).draws.insert(11, crate::hle_gfx::HleDraw { runs: vec![(0x2000, 1)], vals: vec![0x1401_0500], frame: u64::MAX, resolve: Some((copy, rect)), ..Default::default() });
+        let words: Vec<u32> = [[0xC002_1000u32, crate::hooks::HLE_MAGIC, crate::hooks::HLE_DRAW, 11]; 2].concat();
+        for (i, w) in words.iter().enumerate() {
+            mem.write32(0x4000_1000 + 4 * i as u32, *w);
+        }
+        let mut r = Reader { base: 0x4000_1000, size_dw: 0, pos: 0, end: words.len() as u32 };
+        for _ in 0..2 {
+            g.execute_packet(&mut mem, &mut r);
+        }
+        let pass = [(copy[0], copy[3]), (0, 1280 | 720 << 16)];
+        assert_eq!(*log.lock().unwrap(), [pass, pass].concat());
+        assert_eq!(g.regs[0x2000..0x2001], [0x1401_0500]);
+        assert_eq!(g.regs[0x2318..0x231C], [0, copy[1], copy[2], 0]);
+        assert!(g.log.is_empty(), "{:?}", g.log);
+    }
+
+    /// The HLE hooks' NOP packet (`hooks::hle_packet_mem`) reaches the backend as `resolve_dest`, in
+    /// stream order; any other NOP is skipped as before.
+    #[test]
+    fn hle_resolve_marker_reaches_the_backend() {
+        let mut g = Gpu::default();
+        let seen = Dests::default();
+        let log = seen.0.clone();
+        g.renderer = Box::new(seen);
+        let mut mem = crate::mem::Memory::new();
+        let words = [0xC003_1000, crate::hooks::HLE_MAGIC, crate::hooks::HLE_RESOLVE_DEST, 0x1A00_0000, 0x1A3A_0000, 0xC001_1000, 7, 8];
+        for (i, w) in words.iter().enumerate() {
+            mem.write32(0x4000_1000 + 4 * i as u32, *w);
+        }
+        let mut r = Reader { base: 0x4000_1000, size_dw: 0, pos: 0, end: words.len() as u32 };
+        g.execute_packet(&mut mem, &mut r);
+        assert_eq!(r.pos, 5);
+        g.execute_packet(&mut mem, &mut r); // a plain NOP
+        assert_eq!(r.pos, 8);
+        assert_eq!(*log.lock().unwrap(), [(0x1A00_0000, 0x1A3A_0000)]);
+        assert!(g.log.is_empty());
+    }
 
     /// LMA_SEAM_LOG=2 bookkeeping: predicated draws are filed under the bin select they ran with,
     /// the swap compares the two biggest tile groups draw by draw, and a stream the game rewrote

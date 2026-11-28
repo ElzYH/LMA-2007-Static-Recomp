@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Club badges for a mod space from an FM logo pack (#31 item 9).
   tools/badge_pack.py <pack.zip> <clubs_fm.csv> <mods/NAME/badges> [--folder Clubs/Normal/Normal] [--template Badge.mng]
+                      [--logo <fm_uid>=<logo.png> ...]
 
   tools/badge_pack.py --refit <mods/NAME/badges> [--template Badge.mng]   (re-place existing badges)
 `clubs_fm.csv` is what `lma-cli squad-import` writes (id, name_E, fm_uid). For every club whose FM uid
@@ -10,6 +11,9 @@ box the retail crests use (BOX, in the 128 x 256 texture) and written as `<badge
 Scaling uses Pillow when installed, else macOS `sips`. Clubs without a logo are listed at the end
 (FMG 2025 lacks Everton, Walsall and eight more English clubs); the mod loader gives them the
 country crest. Rerun after a pack or roster change; existing .tm2 files are overwritten.
+Some of a pack's files are another club's logo (`WRONG_LOGOS`): those clubs are skipped like a missing
+logo, and their old .tm2 is removed, unless `--logo <fm_uid>=<logo.png>` gives the right one (any
+PNG, fitted the same way; repeatable).
 """
 import csv, os, re, shutil, subprocess, sys, tempfile, zipfile
 
@@ -21,6 +25,14 @@ import badge_tm2
 # opaque box): x 20-109, y 42-154. A logo filling the top 128 x 128 instead floated above the
 # original badges in game (the maintainer, 22 Oct), so logos are fitted into this box.
 BOX = (20, 42, 109, 154)
+
+# Pack files that hold another club's logo, by FM uid (the BACKLOG item "AC Milan's and Celtic's FM
+# pack crests are other clubs'", 29 Oct): FMG Logos 2025.00's config maps both uids to themselves,
+# and FM26's player data has these uids as AC Milan ("Casciavit Milano") and Celtic.
+WRONG_LOGOS = {
+    '1098': "Hapoel Holon's crest in FMG Logos 2025 (FM uid of AC Milan)",
+    '1568': "Girvan FC's crest in FMG Logos 2025 (FM uid of Celtic)",
+}
 
 
 def place(im):
@@ -101,17 +113,27 @@ def main(a):
         m = re.search(r'(?:^|/)' + re.escape(folder) + r'/(\d+)\.png$', n)
         if m:
             by_uid[m.group(1)] = n
-    done, missing = 0, []
+    logos = dict(v.split('=', 1) for k, v in zip(a, a[1:]) if k == '--logo')
+    done, missing, wrong = 0, [], []
     with tempfile.TemporaryDirectory(prefix='badge_pack_') as tmp:
         for r in rows:
             name, uid = r['name_E'], r.get('fm_uid', '')
-            if not uid or uid not in by_uid:
+            key = re.sub(r'[^A-Za-z0-9]', '', name)
+            if uid in logos:
+                src = logos[uid]
+            elif uid in WRONG_LOGOS:
+                wrong.append(f'{name} ({WRONG_LOGOS[uid]})')
+                old = os.path.join(out, key + '.tm2')
+                if os.path.exists(old):
+                    os.remove(old)
+                continue
+            elif not uid or uid not in by_uid:
                 missing.append(name)
                 continue
-            key = re.sub(r'[^A-Za-z0-9]', '', name)
-            src = os.path.join(tmp, uid + '.png')
-            with z.open(by_uid[uid]) as f, open(src, 'wb') as g:
-                shutil.copyfileobj(f, g)
+            else:
+                src = os.path.join(tmp, uid + '.png')
+                with z.open(by_uid[uid]) as f, open(src, 'wb') as g:
+                    shutil.copyfileobj(f, g)
             png = os.path.join(tmp, key + '.png')
             scale(src, png)
             badge_tm2.encode(png, os.path.join(out, key + '.tm2'), template)
@@ -119,6 +141,9 @@ def main(a):
     print(f'{done} badges written to {out}; {len(missing)} clubs without a logo in the pack')
     if missing:
         print('  ' + ', '.join(missing[:40]) + (' ...' if len(missing) > 40 else ''))
+    if wrong:
+        print(f'{len(wrong)} skipped, the pack has another club\'s logo (--logo <fm_uid>=<png> gives the right one):')
+        print('  ' + '; '.join(wrong))
 
 
 if __name__ == '__main__':

@@ -40,8 +40,7 @@ pub(crate) fn pix_offset(regs: &[u32]) -> f32 {
 /// empties the resolves of the other bands (a match's depth target was overwritten with the
 /// bottom band's rows), and trims bloom levels to their texture (320x184 -> 320x180).
 pub(crate) fn resolve_rect(regs: &[u32], verts: &[Vtx]) -> [u32; 4] {
-    let woff = regs[PA_SC_WINDOW_OFFSET];
-    let (wox, woy) = (((woff & 0x7FFF) << 17) as i32 >> 17, (((woff >> 16) & 0x7FFF) << 17) as i32 >> 17);
+    let (wox, woy) = window_offset(regs);
     let pix = pix_offset(regs); // resolve rectangles ignore the pixel-centre shift
     let xs = verts.iter().map(|v| v.pos[0] - pix + wox as f32);
     let ys = verts.iter().map(|v| v.pos[1] - pix + woy as f32);
@@ -50,6 +49,24 @@ pub(crate) fn resolve_rect(regs: &[u32], verts: &[Vtx]) -> [u32; 4] {
     let x1 = xs.fold(f32::MIN, f32::max).round().max(0.0) as u32;
     let y0 = ys.clone().fold(f32::MAX, f32::min).round().max(0.0) as u32;
     let y1 = ys.fold(f32::MIN, f32::max).round().max(0.0) as u32;
+    clip_to_window_scissor(regs, [x0, y0, x1, y1], wox, woy)
+}
+
+/// A native Resolve's rectangle (#171 M1b: x0, y0, x1, y1 as D3D's source rect, before the window
+/// offset) placed and clipped as `resolve_rect` places a copy draw's quad. Under predicated tiling
+/// each pass's offset and scissor leave only its band.
+pub(crate) fn native_resolve_rect(regs: &[u32], [x0, y0, x1, y1]: [i32; 4]) -> [u32; 4] {
+    let (wox, woy) = window_offset(regs);
+    let at = |v: i32, o: i32| (v + o).max(0) as u32;
+    clip_to_window_scissor(regs, [at(x0, wox), at(y0, woy), at(x1, wox), at(y1, woy)], wox, woy)
+}
+
+fn window_offset(regs: &[u32]) -> (i32, i32) {
+    let woff = regs[PA_SC_WINDOW_OFFSET];
+    (((woff & 0x7FFF) << 17) as i32 >> 17, (((woff >> 16) & 0x7FFF) << 17) as i32 >> 17)
+}
+
+fn clip_to_window_scissor(regs: &[u32], [x0, y0, x1, y1]: [u32; 4], wox: i32, woy: i32) -> [u32; 4] {
     let s = RasterCtx::window_scissor(regs, wox, woy);
     let (x0, y0) = (x0.max(s[0] as u32), y0.max(s[1] as u32));
     [x0, y0, x1.min(s[2].max(0) as u32).max(x0), y1.min(s[3].max(0) as u32).max(y0)]
@@ -1319,6 +1336,42 @@ fn decode_texture_rgba8(buf: &[u8], t: &TexInfo, threads: usize) -> Option<Vec<u
 /// two float passes per texel (#304: kickoff's ~55 new 8_8_8_8 textures took 54-63 ms that way,
 /// 14 ns a texel against DXT1's 3).
 fn rgba8888_rows(read: &impl Fn(u32) -> u32, t: &TexInfo, chunk: &mut [u8], w: usize, y0: usize) {
+    if w == 0 {
+        return;
+    }
+    let pitch = t.pitch.max(t.width).max(1);
+    let pitch_aligned = (pitch + 31) & !31;
+    // row by row, not a divide per texel; the swizzle as a byte table (each output byte one of
+    // the word's 4 bytes, or the constant 0 for 4 and 255 for 5..7), the identity a plain copy
+    // (#304, 2 Nov: 7.4 ns a texel on the PC)
+    let swz: [usize; 4] = std::array::from_fn(|i| match (t.swizzle >> (3 * i)) & 7 {
+        s @ 0..=3 => s as usize,
+        4 => 4,
+        _ => 5,
+    });
+    let identity = swz == [0, 1, 2, 3];
+    for (r, row) in chunk.chunks_mut(4 * w).enumerate() {
+        let y = (y0 + r) as u32 + t.packed.1;
+        let row_base = y * pitch;
+        for (c, o) in row.chunks_exact_mut(4).enumerate() {
+            let x = c as u32 + t.packed.0;
+            let offset = if t.tiled { tiled_2d(x as i32, y as i32, pitch_aligned, 2) } else { (row_base + x) << 2 };
+            let b = read(t.base + offset).to_le_bytes();
+            if identity {
+                o.copy_from_slice(&b);
+            } else {
+                let e = [b[0], b[1], b[2], b[3], 0, 255];
+                for i in 0..4 {
+                    o[i] = e[swz[i]];
+                }
+            }
+        }
+    }
+}
+
+/// The 11 Oct `rgba8888_rows` (#517), kept as the reference the faster one must match byte for byte.
+#[cfg(test)]
+fn rgba8888_rows_reference(read: &impl Fn(u32) -> u32, t: &TexInfo, chunk: &mut [u8], w: usize, y0: usize) {
     let pitch = t.pitch.max(t.width).max(1);
     let pitch_aligned = (pitch + 31) & !31;
     let swz: [u32; 4] = std::array::from_fn(|i| (t.swizzle >> (3 * i)) & 7);
@@ -2010,8 +2063,13 @@ impl Renderer {
 
     /// Copy (and optionally clear) an EDRAM rectangle into a tiled texture in memory.
     pub(crate) fn resolve(&mut self, regs: &[u32], mem: &mut dyn GuestMem, verts: &[Vtx]) {
+        self.resolve_at(regs, mem, resolve_rect(regs, verts));
+    }
+
+    /// `resolve` of the (clipped) rectangle `rect`, as the copy draw's quad gives it.
+    pub(crate) fn resolve_at(&mut self, regs: &[u32], mem: &mut dyn GuestMem, rect: [u32; 4]) {
         self.resolves += 1;
-        let [x0, y0, x1, y1] = resolve_rect(regs, verts);
+        let [x0, y0, x1, y1] = rect;
         let surface_pitch = (regs[RB_SURFACE_INFO] & 0x3FFF).max(1);
         let color_base = regs[RB_COLOR_INFO] & 0xFFF;
         let ctl = regs[RB_COPY_CONTROL];
@@ -2239,6 +2297,10 @@ pub(crate) fn assemble(prim: u32, v: &[Vtx], regs: &[u32]) -> Vec<[Vtx; 3]> {
 }
 
 impl crate::backend::RenderBackend for Renderer {
+    fn resolve_rect(&mut self, regs: &[u32], mem: &mut dyn GuestMem, rect: [i32; 4]) {
+        self.resolve_at(regs, mem, native_resolve_rect(regs, rect));
+    }
+
     fn name(&self) -> &'static str {
         "software"
     }
@@ -2274,6 +2336,69 @@ impl crate::backend::RenderBackend for Renderer {
 
 #[cfg(test)]
 mod tests {
+    /// `rgba8888_rows` gives the 11 Oct version's bytes (#304): tiled and linear, every swizzle
+    /// digit (bytes, 0, 1), packed mip offsets, widths that aren't a multiple of the tile, a chunk
+    /// starting part way down, all four endian modes through the same `read` as the decoder.
+    #[test]
+    fn rgba8888_rows_match_the_reference() {
+        let buf: Vec<u8> = (0..1u32 << 22).map(|i| i.wrapping_mul(2654435761).rotate_left(7) as u8).collect();
+        let swizzles = [0o3210, 0o0123, 0o5432, 0o4444, 0o7765, 0o2103, 0o3333, 0o6010];
+        let shapes = [(true, 64, 64, 64), (false, 64, 64, 64), (true, 100, 37, 128), (false, 33, 9, 64), (true, 1, 1, 32), (true, 256, 16, 256), (false, 512, 3, 512)];
+        let mut n = 0;
+        for (tiled, w, h, pitch) in shapes {
+            for (k, swizzle) in swizzles.into_iter().enumerate() {
+                for endian in 0..4 {
+                    for packed in [(0, 0), (16, 8), (4, 0)] {
+                        for y0 in [0usize, 4] {
+                            if y0 as u32 >= h {
+                                continue;
+                            }
+                            let t = super::TexInfo { base: 0x1000, format: 6, endian, tiled, pitch, width: w, height: h, swizzle, packed, clamp: [0, 0] };
+                            let read = |a: u32| {
+                                let o = a.wrapping_sub(t.base) as usize;
+                                buf.get(o..o + 4).map(|b| super::gpu_swap(u32::from_le_bytes(b.try_into().unwrap()), t.endian)).unwrap_or(0)
+                            };
+                            let len = (h as usize - y0) * w as usize * 4;
+                            let (mut a, mut b) = (vec![0u8; len], vec![1u8; len]);
+                            super::rgba8888_rows(&read, &t, &mut a, w as usize, y0);
+                            super::rgba8888_rows_reference(&read, &t, &mut b, w as usize, y0);
+                            assert_eq!(a, b, "tiled {tiled} {w}x{h} pitch {pitch} swizzle #{k} endian {endian} packed {packed:?} y0 {y0}");
+                            n += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(n > 500, "{n} cases");
+    }
+
+    /// `cargo test --release -p runtime --lib rgba8888_speed -- --ignored --nocapture`: the row
+    /// loop against the 11 Oct per-texel one, 1024x1024 tiled, one thread.
+    #[test]
+    #[ignore]
+    fn rgba8888_speed() {
+        let buf: Vec<u8> = (0..1024u32 * 1024 * 4).map(|i| i.wrapping_mul(2654435761) as u8).collect();
+        for swizzle in [0o3210u32, 0o5012] {
+            let t = super::TexInfo { base: 0, format: 6, endian: 2, tiled: true, pitch: 1024, width: 1024, height: 1024, swizzle, packed: (0, 0), clamp: [0, 0] };
+            let read = |a: u32| {
+                let o = a.wrapping_sub(t.base) as usize;
+                buf.get(o..o + 4).map(|b| super::gpu_swap(u32::from_le_bytes(b.try_into().unwrap()), t.endian)).unwrap_or(0)
+            };
+            let mut out = vec![0u8; 1024 * 1024 * 4];
+            let mut time = |f: &dyn Fn(&mut [u8])| {
+                f(&mut out);
+                let s = std::time::Instant::now();
+                for _ in 0..10 {
+                    f(std::hint::black_box(&mut out));
+                }
+                s.elapsed().as_secs_f64() / 10.0 * 1e9 / (1024.0 * 1024.0)
+            };
+            let new = time(&|o| super::rgba8888_rows(&read, &t, o, 1024, 0));
+            let old = time(&|o| super::rgba8888_rows_reference(&read, &t, o, 1024, 0));
+            eprintln!("swizzle {swizzle:o}: rows {new:.2} ns/texel, 11 Oct {old:.2} ns/texel");
+        }
+    }
+
     /// `cargo test --release -p runtime --lib dxt_rgba8_speed -- --ignored --nocapture`: the
     /// byte decode against the float decode and conversion it replaces (one thread, 1024x1024).
     #[test]
@@ -2597,5 +2722,36 @@ mod tex_cache_tests {
         r.new_frame();
         r.prepare_textures(&regs, &mut plain, &sh, &[]);
         assert_eq!(plain.read, 32 << 10);
+    }
+
+    /// A native Resolve's rectangle (#171 M1b) lands where the copy draw's quad lands: with and
+    /// without the pixel-centre shift, unbanded and in each predicated-tiling band (window offset
+    /// up by the band's top, scissor to the band's rows).
+    #[test]
+    fn native_resolve_rect_matches_the_copy_quad() {
+        let quad = |[x0, y0, x1, y1]: [i32; 4], pix: f32| -> Vec<Vtx> {
+            [(x0, y0), (x1, y0), (x0, y1), (x1, y1)]
+                .iter()
+                .map(|&(x, y)| Vtx { pos: [x as f32 + pix, y as f32 + pix, 0.0, 1.0], clip: [0.0; 4], interp: [[0.0; 4]; 16] })
+                .collect()
+        };
+        for vtx_cntl in [0u32, 1] {
+            let pix = if vtx_cntl & 1 == 0 { 0.5 } else { 0.0 };
+            for band in [None, Some(0u32), Some(360)] {
+                let mut regs = vec![0u32; crate::gpu::REG_COUNT];
+                regs[PA_SU_VTX_CNTL] = vtx_cntl;
+                regs[PA_SC_WINDOW_SCISSOR_BR] = 1280 | 720 << 16;
+                if let Some(top) = band {
+                    // the band's rows, moved up to the top of EDRAM by the offset
+                    regs[PA_SC_WINDOW_SCISSOR_TL] = top << 16;
+                    regs[PA_SC_WINDOW_SCISSOR_BR] = 1280 | (top + 360) << 16;
+                    regs[PA_SC_WINDOW_OFFSET] = ((-(top as i32)) as u32 & 0x7FFF) << 16;
+                }
+                for rect in [[0, 0, 1280, 720], [0, 0, 320, 180], [16, 200, 640, 500], [0, 360, 1280, 720]] {
+                    let want = resolve_rect(&regs, &quad(rect, pix));
+                    assert_eq!(native_resolve_rect(&regs, rect), want, "rect {rect:?} band {band:?} pix {pix}");
+                }
+            }
+        }
     }
 }

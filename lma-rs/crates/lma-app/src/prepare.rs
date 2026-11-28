@@ -108,15 +108,11 @@ pub fn source_dir() -> Option<PathBuf> {
     dir.ancestors().find(|d| has(d)).map(Path::to_path_buf)
 }
 
-/// A cargo to build with: the app's own toolchain, rustup's usual place, or one on PATH.
+/// The app's own cargo in `tools/`, installed on the first run. The computer's own Rust (if any) is
+/// never used: a rustup with no default, an MSVC toolchain without Visual Studio or an old version
+/// all broke first runs, and the player shouldn't have to install or fix anything.
 fn find_cargo(tools: &Path) -> Option<PathBuf> {
-    let name = format!("cargo{EXE}");
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
-    let candidates = [Some(tools.join("cargo").join("bin").join(&name)), home.map(|h| h.join(".cargo").join("bin").join(&name))];
-    candidates.into_iter().flatten().find(|p| p.is_file()).or_else(|| {
-        let path = std::env::var_os("PATH")?;
-        std::env::split_paths(&path).map(|d| d.join(&name)).find(|p| p.is_file())
-    })
+    Some(tools.join("cargo").join("bin").join(format!("cargo{EXE}"))).filter(|p| p.is_file())
 }
 
 /// The toolchain installed when there's none: on Windows the GNU one, which brings its own linker
@@ -169,16 +165,95 @@ fn download(url: &str, to: &Path) -> Result<(), String> {
     }
 }
 
-/// The toolchain's environment: a private one lives in `tools/` (CARGO_HOME, RUSTUP_HOME).
-fn cargo_env(cmd: &mut Command, tools: &Path, cargo: &Path) {
+/// The toolchain's environment: a private one lives in `tools/` (CARGO_HOME, RUSTUP_HOME);
+/// `toolchain` pins rustup's choice when the rustup has no default.
+fn cargo_env(cmd: &mut Command, tools: &Path, cargo: &Path, toolchain: Option<&str>) {
     if cargo.starts_with(tools) {
         cmd.env("CARGO_HOME", tools.join("cargo")).env("RUSTUP_HOME", tools.join("rustup"));
+    }
+    // the player's own Rust settings mustn't reach the app's build
+    for k in ["RUSTUP_TOOLCHAIN", "RUSTC", "RUSTC_WRAPPER", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET"] {
+        cmd.env_remove(k);
+    }
+    if let Some(t) = toolchain {
+        cmd.env("RUSTUP_TOOLCHAIN", t);
     }
     if let Some(bin) = cargo.parent() {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let joined = std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path))).unwrap_or(path);
         cmd.env("PATH", joined);
     }
+}
+
+/// Whether rustup's error says it has no toolchain to run (installed without a default one).
+fn no_default_toolchain(stderr: &[u8]) -> bool {
+    let s = String::from_utf8_lossy(stderr);
+    s.contains("no default is configured") || s.contains("no default toolchain") || s.contains("rustup default stable")
+}
+
+/// Whether the rustc beside `cargo` targets the GNU toolchain (`host: ...-gnu`); true without one.
+fn active_is_gnu(cargo: &Path) -> bool {
+    let rustc = cargo.with_file_name(format!("rustc{EXE}"));
+    match Command::new(&rustc).arg("-vV").stderr(Stdio::null()).output() {
+        Ok(o) if o.status.success() => host_is_gnu(&o.stdout),
+        _ => true,
+    }
+}
+
+fn host_is_gnu(vv: &[u8]) -> bool {
+    String::from_utf8_lossy(vv).lines().find_map(|l| l.strip_prefix("host: ")).map_or(true, |h| !h.trim().ends_with("-msvc"))
+}
+
+/// Makes sure `cargo` runs. A rustup with no default toolchain (installed with "none", or the
+/// default removed) can't run cargo at all: then this installs the stable toolchain with that
+/// rustup and returns it, to be pinned for this app's builds only (the player's default stays).
+/// On Windows the same happens when the active toolchain is MSVC (the build links with GNU).
+fn usable_toolchain(tools: &Path, cargo: &Path) -> Result<Option<&'static str>, String> {
+    let try_cargo = |t: Option<&str>| {
+        let mut c = Command::new(cargo);
+        c.arg("--version");
+        cargo_env(&mut c, tools, cargo, t);
+        let out = c.stdout(Stdio::null()).stderr(Stdio::piped()).output();
+        if let Ok(o) = &out {
+            log_run(&c, &o.status, &o.stderr);
+        }
+        out
+    };
+    let out = try_cargo(None).map_err(|e| format!("cargo couldn't start: {e}"))?;
+    // on Windows the build needs the GNU toolchain: an MSVC default without Visual Studio fails at
+    // the first link ("link.exe not found"), so a rustup that isn't on GNU gets it pinned too
+    if out.status.success() && !(cfg!(windows) && !active_is_gnu(cargo)) {
+        return Ok(None);
+    }
+    if !out.status.success() && !no_default_toolchain(&out.stderr) {
+        return Err(format!("Rust is installed but cargo doesn't run:\n{}", tail(&out.stderr)));
+    }
+    let rustup = cargo.with_file_name(format!("rustup{EXE}"));
+    let mut c = Command::new(if rustup.is_file() { rustup.as_os_str() } else { "rustup".as_ref() });
+    c.args(["toolchain", "install", TOOLCHAIN, "--profile", "minimal"]);
+    cargo_env(&mut c, tools, cargo, None);
+    let inst = c.stdout(Stdio::null()).stderr(Stdio::piped()).output();
+    if let Ok(o) = &inst {
+        log_run(&c, &o.status, &o.stderr);
+    }
+    // a working MSVC cargo with no rustup to switch it: build with it (Visual Studio may be there)
+    let working = out.status.success();
+    let inst = match inst {
+        Ok(i) => i,
+        Err(_) if working => return Ok(None),
+        Err(e) => return Err(format!("rustup couldn't start: {e}")),
+    };
+    if !inst.status.success() && working {
+        return Ok(None);
+    }
+    if !inst.status.success() {
+        return Err(format!("installing the Rust toolchain failed:\n{}", tail(&inst.stderr)));
+    }
+    let out = try_cargo(Some(TOOLCHAIN)).map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!("the Rust toolchain was installed but cargo still doesn't run:\n{}", tail(&out.stderr)));
+    }
+    Ok(Some(TOOLCHAIN))
 }
 
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -212,21 +287,119 @@ fn crate_count(lock: &Path) -> u32 {
     std::fs::read_to_string(lock).map(|s| s.matches("[[package]]").count() as u32).unwrap_or(600).max(1)
 }
 
+/// `setup.log` in the app's data folder: what the first run did, every tool's full output and the
+/// computer it ran on, so a failed first run can be reported with one file (a report once said only "(nothing)":
+/// the cause came from a photo of the screen). Paths under
+/// the player's home folder are written as `~`.
+static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
+pub const LOG_NAME: &str = "setup.log";
+
+fn private(s: &str) -> String {
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
+    if home.len() > 1 {
+        s.replace(&home, "~")
+    } else {
+        s.to_string()
+    }
+}
+
+fn log(s: &str) {
+    if let Some(f) = LOG.lock().unwrap().as_mut() {
+        use std::io::Write;
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let _ = writeln!(f, "[{t}] {}", private(s));
+        let _ = f.flush();
+    }
+}
+
+/// A tool's run in the log: its command line, how it ended and all it printed on stderr.
+fn log_run(cmd: &Command, status: &std::process::ExitStatus, stderr: &[u8]) {
+    let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    log(&format!("$ {} {}\n  -> {status}\n{}", cmd.get_program().to_string_lossy(), args.join(" "), capped(&String::from_utf8_lossy(stderr))));
+}
+
+/// A tool's output for the log: its first 100 and last 300 lines (the game's build prints
+/// warnings by the megabyte; a report must stay attachable, and an error is at the end).
+fn capped(s: &str) -> String {
+    let lines: Vec<&str> = s.trim_end().lines().collect();
+    if lines.len() <= 400 {
+        return lines.join("\n");
+    }
+    format!("{}\n[... {} lines left out ...]\n{}", lines[..100].join("\n"), lines.len() - 400, lines[lines.len() - 300..].join("\n"))
+}
+
+fn log_open(data: &Path) {
+    let _ = std::fs::create_dir_all(data);
+    *LOG.lock().unwrap() = std::fs::File::create(data.join(LOG_NAME)).ok();
+    log(&format!(
+        "LMA Manager 2007 first run: lma-app {} ({}), {} {}, data folder {}",
+        env!("CARGO_PKG_VERSION"),
+        stamp(),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        data.display()
+    ));
+    for k in ["RUSTUP_TOOLCHAIN", "RUSTUP_HOME", "CARGO_HOME", "RUSTFLAGS", "RUSTC_WRAPPER"] {
+        if let Some(v) = std::env::var_os(k) {
+            log(&format!("player's environment: {k}={} (not used by the build)", v.to_string_lossy()));
+        }
+    }
+}
+
+/// Known first-run problems: a code to quote in a report, and what the player can do.
+pub const KNOWN: [(&str, &[&str], &str); 8] = [
+    ("SETUP-RUST-DEFAULT", &["no default is configured", "no default toolchain"], "Rust's settings on this computer got in the way. Press Enter to try again; if it happens again, report it with setup.log."),
+    ("SETUP-NETWORK", &["couldn't download", "Could not resolve host", "failed to download", "spurious network error", "Unable to connect", "network is unreachable"], "The download failed: check this computer is online (a VPN or firewall can block it), then press Enter."),
+    ("SETUP-DISK", &["No space left on device", "os error 28", "os error 112", "not enough space on the disk"], "The disk is full: the build needs about 15 GB free. Free some space, then press Enter."),
+    ("SETUP-BLOCKED", &["Access is denied", "os error 5)", "Permission denied", "os error 13", "used by another process", "os error 32"], "Something blocked a file (often antivirus): allow the app's data folder in your antivirus, then press Enter."),
+    ("SETUP-PATH-LONG", &["os error 206", "filename or extension is too long", "path too long"], "A file path is too long for Windows: move the app to a short folder such as C:\\LMA, then press Enter."),
+    ("SETUP-MEMORY", &["memory allocation of", "out of memory", "signal: 9, SIGKILL", "os error 1455", "paging file is too small"], "The computer ran out of memory: close other programs (the build needs about 8 GB), then press Enter."),
+    ("SETUP-LINKER", &["linker `cc` not found", "link.exe` not found", "xcrun: error", "invalid active developer path"], "The C tools the build needs are missing (Mac: Apple's Command Line Tools). Install them, then press Enter."),
+    ("SETUP-SOURCE", &["isn't next to the app", "couldn't find a 'source'"], "The download is incomplete: unzip the whole download again (keep the 'source' folder beside the app)."),
+];
+
+/// The known problem a failure looks like (from its message and the whole log).
+pub fn diagnose(text: &str) -> Option<(&'static str, &'static str)> {
+    KNOWN.iter().find(|(_, pats, _)| pats.iter().any(|p| text.contains(p))).map(|(code, _, fix)| (*code, *fix))
+}
+
+/// The screen's text for a failure: what failed, the known fix if any, and where the details are.
+fn failure(e: &str, data: Option<&Path>) -> String {
+    let log_text = data.and_then(|d| std::fs::read_to_string(d.join(LOG_NAME)).ok()).unwrap_or_default();
+    let mut s = private(e);
+    match diagnose(&format!("{e}\n{log_text}")) {
+        Some((code, fix)) => s += &format!("\n\n{fix}\n[{code}]"),
+        None => s += "\n\n[SETUP-OTHER]",
+    }
+    if data.is_some_and(|d| d.join(LOG_NAME).is_file()) {
+        s += &format!("\nThe details are in {LOG_NAME}: press O to open its folder, and attach it to a bug report.");
+    }
+    s
+}
+
 /// The whole preparation (run on its own thread): ends Done or Failed.
 pub fn run(xex: &Path, state: &Mutex<State>) {
     let set = |s: State| *state.lock().unwrap() = s;
+    let data = data_dir();
     match prepare(xex, &set) {
-        Ok(exe) => set(State::Done(exe)),
-        Err(e) => set(State::Failed(e)),
+        Ok(exe) => {
+            log(&format!("done: {}", exe.display()));
+            set(State::Done(exe))
+        }
+        Err(e) => {
+            log(&format!("FAILED: {e}"));
+            set(State::Failed(failure(&e, data.as_deref())))
+        }
     }
 }
 
 fn prepare(xex: &Path, set: &dyn Fn(State)) -> Result<PathBuf, String> {
     let work = |stage, pct, detail: &str| set(State::Working { stage, pct, detail: detail.to_string() });
     let data = data_dir().ok_or("no folder for the app's data on this computer")?;
+    log_open(&data);
     let (tools, build) = (data.join("tools"), data.join("build"));
     // 1. a compiler
-    work(0, None, "Looking for Rust on this computer");
+    work(0, None, "Setting up the compiler");
     if let Some(e) = missing_c_tools() {
         return Err(e);
     }
@@ -244,20 +417,22 @@ fn prepare(xex: &Path, set: &dyn Fn(State)) -> Result<PathBuf, String> {
                 let _ = std::fs::set_permissions(&init, std::fs::Permissions::from_mode(0o755));
             }
             work(0, None, "Installing the Rust compiler (private to this app)");
-            let st = Command::new(&init)
-                .args(["-y", "--profile", "minimal", "--default-toolchain", TOOLCHAIN, "--no-modify-path"])
+            let mut c = Command::new(&init);
+            c.args(["-y", "--profile", "minimal", "--default-toolchain", TOOLCHAIN, "--no-modify-path"])
                 .env("CARGO_HOME", tools.join("cargo"))
                 .env("RUSTUP_HOME", tools.join("rustup"))
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map_err(|e| e.to_string())?;
-            if !st.success() {
-                return Err("the Rust compiler couldn't be installed".into());
+                .env_remove("RUSTUP_TOOLCHAIN");
+            let out = c.stdout(Stdio::null()).stderr(Stdio::piped()).output().map_err(|e| format!("the Rust installer couldn't start: {e}"))?;
+            log_run(&c, &out.status, &out.stderr);
+            if !out.status.success() {
+                return Err(format!("the Rust compiler couldn't be installed:\n{}", tail(&out.stderr)));
             }
             find_cargo(&tools).ok_or("the Rust compiler was installed but cargo isn't there")?
         }
     };
+    // a toolchain that runs (installs stable if the private rustup has no default)
+    work(0, None, "Checking the Rust compiler");
+    let toolchain = usable_toolchain(&tools, &cargo)?;
     // 2. the source, copied where the build may write
     work(1, None, "");
     let src = source_dir().ok_or("the game's source isn't next to the app (a 'source' folder)")?;
@@ -269,18 +444,23 @@ fn prepare(xex: &Path, set: &dyn Fn(State)) -> Result<PathBuf, String> {
     let cargo_cmd = |args: &[&str]| {
         let mut c = Command::new(&cargo);
         c.args(args).current_dir(&rs);
-        cargo_env(&mut c, &tools, &cargo);
+        cargo_env(&mut c, &tools, &cargo, toolchain);
         c
     };
     // 3. the recompiler, then the game's code from the player's default.xex
     work(2, None, "Building the recompiler");
-    let out = cargo_cmd(&["build", "--release", "-p", "recomp"]).stdout(Stdio::null()).stderr(Stdio::piped()).output().map_err(|e| e.to_string())?;
+    let mut c = cargo_cmd(&["build", "--release", "-p", "recomp"]);
+    let out = c.stdout(Stdio::null()).stderr(Stdio::piped()).output().map_err(|e| e.to_string())?;
+    log_run(&c, &out.status, &out.stderr);
     if !out.status.success() {
         return Err(format!("building the recompiler failed:\n{}", tail(&out.stderr)));
     }
     work(2, None, "Translating every function of the game (a minute or two)");
     let recomp = rs.join("target").join("release").join(format!("lma-recomp{EXE}"));
-    let out = Command::new(&recomp).arg(xex).args(["all", "crates/game-blocks", "999999", "32"]).current_dir(&rs).output().map_err(|e| e.to_string())?;
+    let mut c = Command::new(&recomp);
+    c.arg(xex).args(["all", "crates/game-blocks", "999999", "32"]).current_dir(&rs);
+    let out = c.output().map_err(|e| e.to_string())?;
+    log_run(&c, &out.status, &out.stderr);
     if !out.status.success() {
         return Err(format!("recompiling the game failed:\n{}", tail(&out.stderr)));
     }
@@ -324,6 +504,7 @@ fn prepare(xex: &Path, set: &dyn Fn(State)) -> Result<PathBuf, String> {
     }
     let st = child.wait().map_err(|e| e.to_string())?;
     let err = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+    log_run(&cmd, &st, &err);
     if !st.success() {
         return Err(format!("building the game failed:\n{}", tail(&err)));
     }
@@ -372,6 +553,17 @@ pub fn start(prepare: &Prepare, xex: PathBuf) {
     *s = State::Working { stage: 0, pct: None, detail: String::new() };
     let state = prepare.0.clone();
     std::thread::spawn(move || run(&xex, &state));
+}
+
+/// O on a failed first run opens the folder with setup.log (to attach it to a report).
+pub fn open_log(keys: bevy::prelude::Res<bevy::prelude::ButtonInput<bevy::prelude::KeyCode>>, prepare: bevy::prelude::Res<Prepare>) {
+    if !keys.just_pressed(bevy::prelude::KeyCode::KeyO) || !matches!(*prepare.0.lock().unwrap(), State::Failed(_)) {
+        return;
+    }
+    if let Some(d) = data_dir() {
+        let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        let _ = Command::new(opener).arg(&d).spawn();
+    }
 }
 
 /// The launcher follows the preparation, and hands over to the built game when it's done.
@@ -427,6 +619,88 @@ mod tests {
             assert!(!dst.join(p).exists(), "{p} copied");
         }
         std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn a_rustup_without_a_default_is_recognised() {
+        // the message a player saw (rustup 1.28, Windows)
+        let e = b"error: rustup could not choose a version of cargo to run, because one wasn't specified explicitly, and no default is configured.\nhelp: run 'rustup default stable' to download the latest stable release of Rust and set it as your default toolchain.";
+        assert!(no_default_toolchain(e));
+        assert!(!no_default_toolchain(b"error: linker `cc` not found"));
+    }
+
+    #[test]
+    fn an_msvc_rustc_is_not_gnu() {
+        assert!(!host_is_gnu(b"rustc 1.100.1\nhost: x86_64-pc-windows-msvc\n"));
+        assert!(host_is_gnu(b"rustc 1.100.1\nhost: x86_64-pc-windows-gnu\n"));
+        assert!(host_is_gnu(b"rustc 1.100.1\nhost: aarch64-apple-darwin\n"));
+    }
+
+    #[test]
+    fn a_long_output_keeps_its_start_and_end() {
+        let long: String = (0..10_000).map(|i| format!("line {i}\n")).collect();
+        let c = capped(&long);
+        assert_eq!(c.lines().count(), 401);
+        assert!(c.starts_with("line 0\n") && c.ends_with("line 9999") && c.contains("[... 9600 lines left out ...]"));
+        assert_eq!(capped("a\nb\n"), "a\nb");
+    }
+
+    #[test]
+    fn known_problems_get_a_code_and_a_fix() {
+        let issue = "error: rustup could not choose a version of cargo to run, because one wasn't specified explicitly, and no default is configured.";
+        assert_eq!(diagnose(issue).map(|d| d.0), Some("SETUP-RUST-DEFAULT"));
+        assert_eq!(diagnose("error: failed to write: No space left on device (os error 28)").map(|d| d.0), Some("SETUP-DISK"));
+        assert_eq!(diagnose("Access is denied. (os error 5)").map(|d| d.0), Some("SETUP-BLOCKED"));
+        assert_eq!(diagnose("error: linker `link.exe` not found").map(|d| d.0), Some("SETUP-LINKER"));
+        assert_eq!(diagnose("couldn't download the compiler from https://x (is this computer online?)").map(|d| d.0), Some("SETUP-NETWORK"));
+        assert_eq!(diagnose("something new"), None);
+        let codes: std::collections::BTreeSet<_> = KNOWN.iter().map(|k| k.0).collect();
+        assert_eq!(codes.len(), KNOWN.len(), "codes are unique");
+    }
+
+    #[test]
+    fn a_failure_points_at_the_log_and_hides_the_home_folder() {
+        let d = std::env::temp_dir().join(format!("lma-prep-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        log_open(&d);
+        log("error: something odd");
+        *LOG.lock().unwrap() = None;
+        let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap();
+        let text = failure(&format!("building failed in {home}/x"), Some(&d));
+        assert!(text.contains("~/x") && !text.contains(&home), "{text}");
+        assert!(text.contains("[SETUP-OTHER]") && text.contains("press O") && text.contains(LOG_NAME), "{text}");
+        let log_text = std::fs::read_to_string(d.join(LOG_NAME)).unwrap();
+        assert!(log_text.contains("first run") && log_text.contains("something odd"), "{log_text}");
+        assert!(!failure("x", None).contains("press O"), "no log, no pointer to it");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn only_the_apps_own_cargo_is_used() {
+        let d = std::env::temp_dir().join(format!("lma-prep-cargo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(find_cargo(&d), None, "the computer's Rust is never picked");
+        let bin = d.join("cargo").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join(format!("cargo{EXE}")), b"").unwrap();
+        assert_eq!(find_cargo(&d), Some(bin.join(format!("cargo{EXE}"))));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_players_rust_settings_are_cleared() {
+        let mut c = Command::new("cargo");
+        cargo_env(&mut c, Path::new("/t"), Path::new("/t/cargo/bin/cargo"), None);
+        assert!(c.get_envs().any(|(k, v)| k == "RUSTFLAGS" && v.is_none()));
+        assert!(c.get_envs().any(|(k, v)| k == "RUSTUP_TOOLCHAIN" && v.is_none()));
+        assert!(c.get_envs().any(|(k, v)| k == "RUSTUP_HOME" && v == Some("/t/rustup".as_ref())));
+    }
+
+    #[test]
+    fn a_pinned_toolchain_reaches_cargo() {
+        let mut c = Command::new("cargo");
+        cargo_env(&mut c, Path::new("/nowhere"), Path::new("/usr/bin/cargo"), Some(TOOLCHAIN));
+        assert!(c.get_envs().any(|(k, v)| k == "RUSTUP_TOOLCHAIN" && v == Some(TOOLCHAIN.as_ref())));
     }
 
     #[test]

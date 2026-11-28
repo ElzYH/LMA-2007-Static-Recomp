@@ -51,9 +51,11 @@ def fetch(div, season, cache):
         except Exception as e:
             print(f"  ! {url}: {e}", flush=True)
             return None
-        open(path, "wb").write(body)
+        with open(path, "wb") as f:
+            f.write(body)
         time.sleep(0.5)
-    return open(path, "rb").read().decode("utf-8-sig", errors="replace")
+    with open(path, "rb") as f:
+        return f.read().decode("utf-8-sig", errors="replace")
 
 
 # leagues that break a points tie on head-to-head first (La Liga 2006/07: Real Madrid over Barcelona)
@@ -120,7 +122,9 @@ def name_map(paths):
     """club name_E -> (country, words) from clubs.csv files, later files overriding earlier ids."""
     by_id = {}
     for p in paths:
-        for r in csv.DictReader(open(p, encoding="utf-8-sig")):
+        with open(p, encoding="utf-8-sig") as f:
+            rows = list(csv.DictReader(f))
+        for r in rows:
             prev = by_id.get(r["id"], {})
             name = (r.get("name_E") or "").strip() or prev.get("name", "")
             country = (r.get("country") or "").strip() or prev.get("country", "")

@@ -2,6 +2,7 @@
 
 usage: python ppcdis.py <default.pe> <start_hex> <end_hex>
 Covers the common integer/branch/load-store forms; anything else prints as raw.
+Tests: tools/test_ppcdis.py
 """
 import struct
 import sys
@@ -55,8 +56,15 @@ def dis(w, a):
             spr = ((w >> 11) & 31) << 5 | ((w >> 16) & 31)
             n = {8: "lr", 9: "ctr", 1: "xer"}.get(spr, str(spr))
             return f"{'mf' if xo == 339 else 'mt'}{n} r{rd}"
-        names = {444: "or", 28: "and", 0: "cmpw", 32: "cmplw", 266: "add", 40: "subf", 23: "lwzx", 151: "stwx",
-                 235: "mullw", 8: "subfc", 136: "subfe", 316: "xor", 24: "slw", 536: "srw", 824: "srawi", 87: "lbzx"}
+        if xo in (0, 32):
+            return f"{'cmpl' if xo else 'cmp'}{'d' if (w >> 21) & 1 else 'w'} cr{rd >> 2},r{ra},r{rb}"
+        # logical ops and shifts write rA from rS (the rd field): `or rA,rS,rB`; srawi's rB field is the shift
+        logical = {444: "or", 28: "and", 316: "xor", 24: "slw", 536: "srw"}
+        if xo in logical:
+            return f"{logical[xo]} r{ra},r{rd},r{rb}"
+        if xo == 824:
+            return f"srawi r{ra},r{rd},{rb}"
+        names = {266: "add", 40: "subf", 23: "lwzx", 151: "stwx", 235: "mullw", 8: "subfc", 136: "subfe", 87: "lbzx"}
         return f"{names.get(xo, 'x31/' + str(xo))} r{rd},r{ra},r{rb}"
     return f".long {w:#010x}"
 

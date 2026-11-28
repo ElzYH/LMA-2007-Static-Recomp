@@ -378,9 +378,58 @@ fn passthrough_vs_trimmed(mask: u16) -> String {
     format!("struct In {{ {fin} }};\nstruct Out {{ {fout} }};\n@vertex fn main(v: In, @builtin(instance_index) ii: u32) -> Out {{\n    var o: Out;\n    o.pos = v.pos;\n    o.di = ii;{copy}\n    return o;\n}}\n")
 }
 
+/// The bindings a draw's bind group holds (`Rec`): what an explicit layout must declare.
+#[derive(Clone, Copy)]
+struct Binds<'a> {
+    /// `consts_arr` (binding 0): every draw with a shader reading constants
+    consts: bool,
+    /// `fetch_arr` and `vmem` (1, 2)
+    fetches: bool,
+    /// `fvals` (3)
+    uses_f: bool,
+    /// texture and sampler pairs (16 + 2k, 17 + 2k)
+    textures: &'a [(u32, wgpu::TextureView, wgpu::Sampler)],
+}
+
+/// The layout of a draw on a GPU without FLOAT32_FILTERABLE (the iOS Simulator): an auto layout
+/// derives every sampled `texture_2d<f32>` as filterable, which a resolve's Rgba32Float view isn't,
+/// so creating the bind group failed. There `sampler()` only makes Nearest samplers, so declaring
+/// the textures unfilterable and the samplers non-filtering changes nothing else.
+fn unfilterable_layout(device: &wgpu::Device, b: Binds) -> wgpu::PipelineLayout {
+    let vis = wgpu::ShaderStages::VERTEX_FRAGMENT;
+    let storage = |binding| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: vis,
+        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+        count: None,
+    };
+    let mut entries = Vec::new();
+    if b.consts {
+        entries.push(storage(0));
+    }
+    if b.fetches {
+        entries.extend([storage(1), storage(2)]);
+    }
+    if b.uses_f {
+        entries.push(storage(3));
+    }
+    for (k, _, _) in b.textures {
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 16 + 2 * k,
+            visibility: vis,
+            ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+            count: None,
+        });
+        entries.push(wgpu::BindGroupLayoutEntry { binding: 17 + 2 * k, visibility: vis, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering), count: None });
+    }
+    let group = (!entries.is_empty()).then(|| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("xenos draw (unfilterable)"), entries: &entries }));
+    let groups: Vec<Option<&wgpu::BindGroupLayout>> = group.iter().map(Some).collect();
+    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("xenos draw (unfilterable)"), bind_group_layouts: &groups, immediate_size: 0 })
+}
+
 /// The render pipeline for `key` with vertex module `vs` (the passthrough one for CPU-transformed
-/// vertices) and pixel module `ps` (the depth-only one for none).
-fn make_pipeline(device: &wgpu::Device, key: PipelineKey, vs: &wgpu::ShaderModule, ps: &wgpu::ShaderModule, trimmed: Option<u16>) -> wgpu::RenderPipeline {
+/// vertices) and pixel module `ps` (the depth-only one for none); `layout` None derives it.
+fn make_pipeline(device: &wgpu::Device, key: PipelineKey, vs: &wgpu::ShaderModule, ps: &wgpu::ShaderModule, trimmed: Option<u16>, layout: Option<&wgpu::PipelineLayout>) -> wgpu::RenderPipeline {
     // the passthrough's vertex: position, then the 16 interpolants; trimmed (`Trim`), only the
     // position and `trimmed`'s interpolants are attributes
     let attrs: Vec<wgpu::VertexAttribute> = match trimmed {
@@ -414,7 +463,7 @@ fn make_pipeline(device: &wgpu::Device, key: PipelineKey, vs: &wgpu::ShaderModul
     };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("xenos draw"),
-        layout: None,
+        layout,
         vertex: wgpu::VertexState {
             module: vs,
             entry_point: Some("main"),
@@ -497,7 +546,9 @@ impl Prewarm {
     }
 
     /// Read the cache file, start building what it lists, and keep it open to add new entries.
-    fn start(path: &std::path::Path, device: &wgpu::Device, passthrough: &wgpu::ShaderModule, depth_only: &wgpu::ShaderModule, msaa2: bool) -> Self {
+    /// `derived`: the device takes derived layouts (FLOAT32_FILTERABLE); without it only the
+    /// shaders are built, since the draws' pipelines need `unfilterable_layout`.
+    fn start(path: &std::path::Path, device: &wgpu::Device, passthrough: &wgpu::ShaderModule, depth_only: &wgpu::ShaderModule, msaa2: bool, derived: bool) -> Self {
         let text = std::fs::read_to_string(path).unwrap_or_default();
         let (current, ps, vs, pipes) = Self::read(&text);
         let mut w = Prewarm::off();
@@ -532,14 +583,14 @@ impl Prewarm {
                 }
             }
             let mut built = 0;
-            for key in pipes {
+            for key in pipes.into_iter().filter(|_| derived) {
                 let v = if key.vs == 0 { Some(&passthrough) } else { vsm.get(&key.vs) };
                 let p = if key.ps == 0 { Some(&depth_only) } else { psm.get(&key.ps) };
                 let (Some(v), Some(p)) = (v, p) else { continue };
                 if key.samples > 1 && !msaa2 {
                     continue;
                 }
-                if tx.send(Warm::Pipe(key, make_pipeline(&device, key, v, p, None))).is_err() {
+                if tx.send(Warm::Pipe(key, make_pipeline(&device, key, v, p, None, None))).is_err() {
                     return;
                 }
                 built += 1;
@@ -800,6 +851,9 @@ pub struct WgpuBackend {
     /// order (`next_gen` at the resolve) lets the present compose them as memory would hold them:
     /// a later resolve over the same rows wins, whatever its start row (#540).
     frame_resolves: HashMap<u32, (wgpu::TextureView, u32, u32, u32, u32, u64)>,
+    /// HLE D3D (#171): guest physical ranges of textures the game resolved into through D3D's
+    /// Resolve this frame (`resolve_dest`): resolves there stay on the GPU, with no read-back.
+    hle_dests: Vec<(u32, u32)>,
     /// Command-processor runs so far (guest code may change memory between two).
     run: u64,
     /// Frames presented so far.
@@ -853,6 +907,10 @@ struct Resolved {
     checked_run: u64,
     /// Frame in which it was last checked in full (other runs check `sample`).
     checked_frame: u64,
+    /// A copy whose bytes never landed (kept by HLE, #171, or a skipped read-back, #864): its
+    /// buffer, its length and guest memory's page stamp there right after it, for a save state to
+    /// land it (`land_kept`) as it would have landed otherwise (#1029: a composed face texture).
+    kept_src: Option<(wgpu::Buffer, usize, Option<u32>)>,
 }
 
 /// The bytes of a `len`-byte resolve that runs within a frame compare (`alias_valid`): the first
@@ -1754,7 +1812,7 @@ impl WgpuBackend {
         }
         // the prewarm cache lists full-interface pipelines: off when trimming
         let prewarm = match std::env::var_os("LMA_PIPELINE_CACHE").filter(|p| !p.is_empty() && trim.is_none()) {
-            Some(p) => Prewarm::start(std::path::Path::new(&p), &device, &vs, &depth_only_ps, msaa2),
+            Some(p) => Prewarm::start(std::path::Path::new(&p), &device, &vs, &depth_only_ps, msaa2, float_filterable),
             None => Prewarm::off(),
         };
         Ok(Self {
@@ -1826,6 +1884,7 @@ impl WgpuBackend {
             present_bufs: Vec::new(),
             readback_bufs: Vec::new(),
             frame_resolves: HashMap::default(),
+            hle_dests: Vec::new(),
             run: 0,
             frame: 0,
             composed: HashMap::default(),
@@ -2180,17 +2239,18 @@ impl WgpuBackend {
         }
     }
 
-    fn pipeline(&mut self, key: PipelineKey) -> &wgpu::RenderPipeline {
+    fn pipeline(&mut self, key: PipelineKey, binds: Binds) -> &wgpu::RenderPipeline {
         if !self.pipelines.contains_key(&key) {
             self.take_prewarmed();
         }
         if !self.pipelines.contains_key(&key) {
             let _p = crate::prof::span(crate::prof::Cat::RtPipeline);
+            let layout = (!self.float_filterable).then(|| unfilterable_layout(&self.device, binds));
             let pipeline = match self.trim {
                 None => {
                     let vs = if key.vs == 0 { &self.vs } else { &self.vs_modules[&key.vs].0 };
                     let ps = if key.ps == 0 { &self.depth_only_ps } else { &self.ps_modules[&key.ps].0 };
-                    make_pipeline(&self.device, key, vs, ps, None)
+                    make_pipeline(&self.device, key, vs, ps, None, layout.as_ref())
                 }
                 Some(t) => {
                     // the interpolants this pipeline carries: its vertex shader's, or (CPU-transformed
@@ -2208,7 +2268,7 @@ impl WgpuBackend {
                     }
                     let vs = if key.vs == 0 { &self.pass_trimmed[&mask] } else { &self.vs_modules[&key.vs].0 };
                     let ps = if key.ps == 0 { &self.depth_only_ps } else { &self.ps_trimmed[&(key.ps, mask)] };
-                    make_pipeline(&self.device, key, vs, ps, (key.vs == 0).then_some(mask))
+                    make_pipeline(&self.device, key, vs, ps, (key.vs == 0).then_some(mask), layout.as_ref())
                 }
             };
             self.pipelines.insert(key, pipeline);
@@ -2852,9 +2912,9 @@ impl WgpuBackend {
         // trimmed interfaces: the interpolants some vertex carries (one zero everywhere arrives as zero)
         let imask = if self.trim.is_some() { tris.iter().flat_map(|t| t.v.iter()).fold(0u16, |m, v| (0..16).filter(|&d| v.interp[d].iter().any(|x| x.to_bits() != 0)).fold(m, |m, d| m | 1 << d)) } else { 0 };
         let key = PipelineKey { samples: key_samples(self.surface_key(0, regs)), imask, ..Self::key(&ctx, regs, 0, 0, ps_hash, depth_only) };
-        self.pipeline(key);
-        let di = (ps_hash != 0).then(|| self.put_consts(regs, &ctx, 0, 0, (0, 0), 0, ps_hash, &textures));
         let uses_f = self.ps_modules.get(&ps_hash).is_some_and(|m| m.3.as_ref().is_none_or(|l| !l.is_empty()));
+        self.pipeline(key, Binds { consts: ps_hash != 0, fetches: false, uses_f, textures: &textures.0 });
+        let di = (ps_hash != 0).then(|| self.put_consts(regs, &ctx, 0, 0, (0, 0), 0, ps_hash, &textures));
         let first = (self.batch.verts.len() / (VERTEX_FLOATS * 4)) as u32;
         self.batch.verts.extend(data.iter().flat_map(|f| f.to_le_bytes()));
         let c = ctx.constant;
@@ -2897,7 +2957,9 @@ impl WgpuBackend {
         let Some(scissor) = self.begin(&ctx, regs) else { return true };
         let cull = (ctx.cull_front as u32) | ((ctx.cull_back as u32) << 1) | ((ctx.cw_front as u32) << 2);
         let key = PipelineKey { samples: key_samples(self.surface_key(0, regs)), ..Self::key(&ctx, regs, vs_hash, cull, ps_hash, depth_only) };
-        self.pipeline(key);
+        let uses = |sl: Option<&Option<Vec<u32>>>| sl.is_some_and(|s| s.as_ref().is_none_or(|l| !l.is_empty()));
+        let uses_f = uses(self.vs_modules.get(&vs_hash).map(|m| &m.2)) || uses(self.ps_modules.get(&ps_hash).map(|m| &m.3));
+        self.pipeline(key, Binds { consts: true, fetches: window.is_some(), uses_f, textures: &textures.0 });
         let vmem_base = window.map_or(0, |w| w.0);
         let (mut fetch_idx, mut vmem) = (0, (0, 0));
         let _vw = crate::prof::span(crate::prof::Cat::RtVwin);
@@ -2953,8 +3015,6 @@ impl WgpuBackend {
             Some(self.put_consts(regs, &ctx, vmem_base, fetch_idx, vmem, vs_hash, ps_hash, &textures))
         };
         let _rec = crate::prof::span(crate::prof::Cat::RtRecord);
-        let uses = |sl: Option<&Option<Vec<u32>>>| sl.is_some_and(|s| s.as_ref().is_none_or(|l| !l.is_empty()));
-        let uses_f = uses(self.vs_modules.get(&vs_hash).map(|m| &m.2)) || uses(self.ps_modules.get(&ps_hash).map(|m| &m.3));
         let b = &mut self.batch;
         let src_key = (src.0, src.1, prim);
         let first = match b.idx_by_src.get(&src_key) {
@@ -3604,7 +3664,7 @@ impl WgpuBackend {
         let fmt = (dinfo >> 7) & 0x3F;
         let copy_cmd = (ctl >> 20) & 3;
         if debug_env(&RESOLVE_LOG, "LMA_RESOLVE_LOG") {
-            eprintln!("LMA_RESOLVE_LOG: guest frame {} dest {dest:#010x} rect {x0},{y0}-{x1},{y1} dpitch {dpitch} dheight {dheight} fmt {fmt} depth {from_depth} cmd {copy_cmd} src {color_base:#x}", crate::threaded::GUEST_FRAME.load(std::sync::atomic::Ordering::Relaxed));
+            eprintln!("LMA_RESOLVE_LOG: guest frame {} dest {dest:#010x} rect {x0},{y0}-{x1},{y1} dpitch {dpitch} dheight {dheight} fmt {fmt} depth {from_depth} cmd {copy_cmd} src {color_base:#x} hle-marked {}", crate::threaded::GUEST_FRAME.load(std::sync::atomic::Ordering::Relaxed), hle_keeps(&self.hle_dests, crate::gpu::phys(dest), 1, 0));
         }
         self.flush();
         let mut enc = self.device.create_command_encoder(&Default::default());
@@ -3619,14 +3679,20 @@ impl WgpuBackend {
             // Otherwise the whole texture is pre-loaded so texels outside the rectangle survive.
             let written_rows = (y1 - y0).min(rows) as usize;
             let tile_row = (pitch_aligned * 32 * 4) as usize;
-            let (len, prefill) = if dpitch == pitch_aligned && x1 - x0 >= dpitch {
+            let full_width = dpitch == pitch_aligned && x1 - x0 >= dpitch;
+            let (len, prefill) = if full_width {
                 let n = written_rows.div_ceil(32);
                 ((n * tile_row).min(full), (written_rows % 32 != 0).then(|| (n - 1) * tile_row))
             } else {
                 (full, Some(0))
             };
+            // a D3D Resolve into a texture (HLE, #171): its GPU copy is what draws sample, and
+            // nothing goes back to guest memory (so nothing of guest memory is needed either).
+            // Small ones still land: the auto-exposure's luminance targets (80x48, 320x184) are
+            // resolved for the CPU to read (#6, 13 Oct); the frame-sized targets are the bytes.
+            let keep = hle_keeps(&self.hle_dests, crate::gpu::phys(dest), len, hle_land_below());
             let dst = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("resolve dst"), size: len as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-            if let Some(from) = prefill.filter(|&from| from < len) {
+            if let Some(from) = prefill.filter(|&from| from < len && (!keep || from > 0)) {
                 let lo = crate::gpu::phys(dest) + from as u32;
                 let hi = lo + (len - from) as u32;
                 // the guest's bytes, then on the GPU whatever resolves still on their way back will
@@ -3700,13 +3766,25 @@ impl WgpuBackend {
                 pass.set_bind_group(0, &bg, &[]);
                 pass.dispatch_workgroups((x1 - x0).min(dpitch).div_ceil(8), (y1 - y0).div_ceil(8), 1);
             }
-            // LMA_SKIP_LAND=<hex dest,...> (#171 experiment): these destinations keep their GPU copy only,
-            // no read-back into guest memory (which resolves the guest never reads with the CPU)
-            if !skip_land(dest_phys) {
+            // a resolve stays on the GPU with no read-back when LMA_SKIP_LAND says so (#864) or the
+            // destination is one the Resolve hook marked (#729 M1a: an HLE texture the CPU never reads,
+            // except the small luminance targets, hle_land_below)
+            if keep {
+                HLE_KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                HLE_KEPT[1].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            if !(skip_land(dest_phys) || keep) {
                 let read = self.take_readback_buf(len as u64);
                 enc.copy_buffer_to_buffer(&dst, 0, &read, 0, len as u64);
                 readback = Some((read, dst.clone(), len));
             }
+            // never landed, the copy stays valid until guest code writes that memory (with a
+            // write watch; without one, until another resolve replaces it)
+            let kept = keep.then(|| self.soft.range_stamp(mem, dest_phys, len as u32)).flatten();
+            // the bytes a save state lands (`land_kept`): an HLE copy's when every byte of it was
+            // written; a skipped read-back's (#864, headless) always, its buffer was pre-loaded
+            let skipped = !keep && skip_land(dest_phys);
+            let mut kept_src = ((keep && full_width) || skipped).then(|| (dst.clone(), len, if skipped { self.soft.range_stamp(mem, dest_phys, len as u32) } else { kept }));
             // a newer resolve over this memory replaces older aliases there
             self.resolved.retain(|&d, r| d == dest_phys || d.saturating_add(r.pitch_aligned * r.h * 4) <= dest_phys || d >= dest_phys + len as u32);
             match alias {
@@ -3714,7 +3792,8 @@ impl WgpuBackend {
                     if !from_depth {
                         self.frame_resolves.insert(dest_phys, (view.clone(), dinfo & 7, pitch_aligned, aw, ah, self.next_gen));
                     }
-                    self.resolved.insert(dest_phys, Resolved { format: if from_depth { 22 } else { 6 }, tex, view, gen: kept_gen.unwrap_or(self.next_gen), content: self.next_gen, made_frame: self.frame, swizzled: HashMap::default(), endian: dinfo & 7, pitch_aligned, w: aw, h: ah, landed: None, land_stamp: None, checked_run: 0, checked_frame: 0 });
+                    let landed = kept.map(|_| (len as u32, 0, 0));
+                    self.resolved.insert(dest_phys, Resolved { format: if from_depth { 22 } else { 6 }, tex, view, gen: kept_gen.unwrap_or(self.next_gen), content: self.next_gen, made_frame: self.frame, swizzled: HashMap::default(), endian: dinfo & 7, pitch_aligned, w: aw, h: ah, landed, land_stamp: kept, checked_run: self.run, checked_frame: self.frame, kept_src: kept_src.take() });
                     self.res_made.push((dest_phys, self.next_gen));
                     self.next_gen += 1;
                 }
@@ -3789,7 +3868,12 @@ impl WgpuBackend {
 
     fn resolve(&mut self, regs: &[u32], mem: &mut dyn GuestMem, verts: &[Vtx]) {
         // the rectangle exactly as raster::Renderer::resolve computes it
-        let [x0, y0, x1, y1] = raster::resolve_rect(regs, verts);
+        self.resolve_at(regs, mem, raster::resolve_rect(regs, verts));
+    }
+
+    /// `resolve` of the clipped rectangle `rect` (a copy draw's, or a native Resolve's: #171 M1b).
+    fn resolve_at(&mut self, regs: &[u32], mem: &mut dyn GuestMem, rect: [u32; 4]) {
+        let [x0, y0, x1, y1] = rect;
         let pitch = (regs[RB_SURFACE_INFO] & 0x3FFF).max(1);
         let color_base = self.surface_key(regs[RB_COLOR_INFO] & 0xFFF, regs);
         let depth_base = self.surface_key(regs[RB_DEPTH_INFO] & 0xFFF, regs);
@@ -3807,7 +3891,7 @@ impl WgpuBackend {
         } else {
             self.download(true, color_base, pitch, x0, y0, x1, y1);
         }
-        self.soft.resolve(regs, mem, verts);
+        self.soft.resolve_at(regs, mem, rect);
         self.stats.resolves += 1;
         // clears happened in the software EDRAM: push the rectangle back
         if ctl & (1 << 8) != 0 {
@@ -3822,6 +3906,16 @@ impl WgpuBackend {
 }
 
 impl RenderBackend for WgpuBackend {
+    fn resolve_rect(&mut self, regs: &[u32], mem: &mut dyn GuestMem, rect: [i32; 4]) {
+        self.resolve_at(regs, mem, raster::native_resolve_rect(regs, rect));
+    }
+
+    fn resolve_dest(&mut self, lo: u32, hi: u32) {
+        if !self.hle_dests.contains(&(lo, hi)) {
+            self.hle_dests.push((lo, hi));
+        }
+    }
+
     fn regs_dirty(&mut self, blocks: &[u64]) {
         // float constants: registers 0x4000.. (vertex) and 0x4400.. (pixel), 16 blocks of 64 each
         let w = blocks.get(FLOAT_BASE / 64 / 64).copied().unwrap_or(u64::MAX);
@@ -3895,6 +3989,40 @@ impl RenderBackend for WgpuBackend {
 
     fn complete_range(&mut self, mem: &mut dyn GuestMem, lo: u32, hi: u32) {
         self.complete(mem, lo, hi);
+    }
+
+    fn land_kept(&mut self, mem: &mut dyn GuestMem) {
+        // still what guest memory would hold: no guest write there since the copy (with a write
+        // watch; without one, a copy stays valid until another resolve replaces it)
+        let mut copies = Vec::new();
+        for (&dest, r) in self.resolved.iter_mut() {
+            if let Some((src, len, stamp)) = r.kept_src.take() {
+                copies.push((dest, src, len, stamp));
+            }
+        }
+        copies.retain(|&(dest, _, len, stamp)| stamp.is_none() || self.soft.range_stamp(mem, dest, len as u32) == stamp);
+        if copies.is_empty() {
+            return;
+        }
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        let mut landing = Vec::new();
+        for (dest, src, len, _) in copies {
+            let read = self.take_readback_buf(len as u64);
+            enc.copy_buffer_to_buffer(&src, 0, &read, 0, len as u64);
+            landing.push((Arc::new(std::sync::atomic::AtomicBool::new(false)), read, src, dest, len));
+        }
+        let maps = landing.iter().map(|(ready, read, ..)| (read.clone(), ready.clone())).collect();
+        self.submit_ordered(enc.finish(), maps);
+        let n = landing.len();
+        for (ready, read, src, dest, len) in landing {
+            let id = self.next_readback;
+            self.next_readback += 1;
+            self.pending.push(Readback { id, ready, read, src, dest, len });
+        }
+        self.complete_all(mem);
+        if debug_env(&HLE_LOG, "LMA_HLE_LOG") {
+            eprintln!("LMA_HLE_LOG: {n} resolves kept on the GPU landed for a save state");
+        }
     }
 
     fn fence(&mut self, mem: &mut dyn GuestMem) {
@@ -3979,6 +4107,11 @@ impl RenderBackend for WgpuBackend {
             let keep: std::collections::HashSet<u64> = self.res_made.iter().map(|(_, c)| *c).collect();
             self.res_sampled.retain(|c| keep.contains(c));
             self.res_prev = std::mem::take(&mut self.res_made);
+        }
+        self.hle_dests.clear();
+        if self.frame % 300 == 0 && debug_env(&HLE_LOG, "LMA_HLE_LOG") {
+            let k = |i: usize| HLE_KEPT[i].load(std::sync::atomic::Ordering::Relaxed);
+            eprintln!("LMA_HLE_LOG: frame {}: resolves kept on the GPU {} ({} MB not read back)", self.frame, k(0), k(1) >> 20);
         }
         if let Some(img) = self.present_gpu(regs, fb, w, h) {
             self.frame_resolves.clear();
@@ -4194,6 +4327,130 @@ mod tests {
         }
     }
 
+    /// A save state lands the copies that never reached guest memory (#1029: the editor's composed
+    /// face texture came back black after a load): a skipped read-back's always, a kept HLE copy's
+    /// only while the game hasn't written there since. Each lands once. Skipped without a GPU.
+    #[test]
+    fn a_save_state_lands_the_kept_copies_the_game_didnt_overwrite() {
+        let Ok(mut b) = WgpuBackend::new() else { return };
+        let mut mem = guest::mem::Memory::new();
+        let len = 8192usize;
+        let (skipped, kept, overwritten) = (0x0010_0000u32, 0x0020_0000u32, 0x0030_0000u32);
+        let gpu_bytes = |seed: u8| (0..len).map(|i| (i as u8).wrapping_mul(7).wrapping_add(seed)).collect::<Vec<u8>>();
+        let put = |b: &mut WgpuBackend, mem: &mut guest::mem::Memory, dest: u32, seed: u8, stamped: bool| {
+            let buf = b.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: len as u64, usage: wgpu::BufferUsages::COPY_SRC, mapped_at_creation: true });
+            buf.slice(..).get_mapped_range_mut().copy_from_slice(&gpu_bytes(seed));
+            buf.unmap();
+            // the page stamp right after the copy, as `resolve` records it (none for a skipped read-back's)
+            let stamp = if stamped { b.soft.range_stamp(mem, dest, len as u32) } else { None };
+            let tex = b.device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&Default::default());
+            #[rustfmt::skip]
+            b.resolved.insert(dest, Resolved { format: 6, tex, view, gen: 0, content: 0, made_frame: 0, swizzled: HashMap::default(), endian: 0, pitch_aligned: 32, w: 32, h: 64, landed: None, land_stamp: stamp, checked_run: 0, checked_frame: 0, kept_src: Some((buf, len, stamp)) });
+        };
+        put(&mut b, &mut mem, skipped, 1, false);
+        put(&mut b, &mut mem, kept, 2, true);
+        put(&mut b, &mut mem, overwritten, 3, true);
+        if b.resolved[&kept].kept_src.as_ref().unwrap().2.is_none() {
+            return; // no write watch on this memory: nothing to tell the two kept copies apart by
+        }
+        // the game writes over the third copy's memory after the copy
+        mem.write(overwritten, &vec![0xAB; len]);
+        b.land_kept(&mut mem);
+        let read = |mem: &mut guest::mem::Memory, a: u32| {
+            let mut v = vec![0u8; len];
+            mem.read(a, &mut v);
+            v
+        };
+        assert!(read(&mut mem, skipped) == gpu_bytes(1), "the skipped read-back lands");
+        assert!(read(&mut mem, kept) == gpu_bytes(2), "the kept copy over unchanged memory lands");
+        assert!(read(&mut mem, overwritten) == vec![0xAB; len], "the game's later write stays");
+        assert!(b.resolved.values().all(|r| r.kept_src.is_none()), "each lands once");
+        // a second save state lands nothing again: the game's write after the first one stays
+        mem.write(kept, &vec![0xCD; len]);
+        b.land_kept(&mut mem);
+        assert!(read(&mut mem, kept) == vec![0xCD; len]);
+    }
+
+    /// A draw sampling a resolve's Rgba32Float view on a GPU without FLOAT32_FILTERABLE (the iOS
+    /// Simulator's): the derived layout refuses the view, `unfilterable_layout` takes it. Skipped
+    /// without a GPU adapter.
+    #[test]
+    fn an_unfilterable_gpu_samples_float_resolves() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let Ok(adapter) = futures_lite::future::block_on(instance.request_adapter(&Default::default())) else { return };
+        // no optional features: like a device that lacks FLOAT32_FILTERABLE
+        let (device, _queue) = futures_lite::future::block_on(adapter.request_device(&Default::default())).unwrap();
+        assert!(!device.features().contains(wgpu::Features::FLOAT32_FILTERABLE));
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let consts = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 16, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
+        let sampler = device.create_sampler(&Default::default()); // Nearest, as `sampler()` makes them here
+        // a pixel shader's fetch constant 0, declared as `shader_wgsl` declares it
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(
+                "@group(0) @binding(0) var<storage, read> consts_arr: array<vec4<f32>>;
+                 @group(0) @binding(16) var tex0: texture_2d<f32>;
+                 @group(0) @binding(17) var smp0: sampler;
+                 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(f32(i), 0.0, 0.0, 1.0); }
+                 @fragment fn fs() -> @location(0) vec4<f32> { return textureSample(tex0, smp0, vec2<f32>(0.5)) * consts_arr[0]; }"
+                    .into(),
+            ),
+        });
+        let textures = [(0u32, view.clone(), sampler.clone())];
+        let bind = |layout: Option<&wgpu::PipelineLayout>| {
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: None,
+                layout,
+                vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: consts.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&view) },
+                    wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::Sampler(&sampler) },
+                ],
+            });
+            futures_lite::future::block_on(scope.pop())
+        };
+        assert!(bind(None).is_some(), "the derived layout wants a filterable texture");
+        let layout = unfilterable_layout(&device, Binds { consts: true, fetches: false, uses_f: false, textures: &textures });
+        assert!(bind(Some(&layout)).is_none());
+    }
+
     /// The backend's own shaders compile only when a GPU first runs them; check them here.
     #[test]
     fn builtin_shaders_validate() {
@@ -4275,6 +4532,19 @@ fn alias_follows(id: u64, gen: u64, content: u64) -> u64 {
     if (id & 0xFFF) as u32 == 0x688 { gen } else { content }
 }
 
+/// HLE D3D (#171 M1a): a resolve stays on the GPU, with no read-back, when its destination starts in
+/// a texture a hooked Resolve marked this frame (`resolve_dest`) and it is at least `below` bytes.
+fn hle_keeps(dests: &[(u32, u32)], dest_phys: u32, len: usize, below: usize) -> bool {
+    len >= below && dests.iter().any(|&(lo, hi)| (lo..hi).contains(&dest_phys))
+}
+
+/// HLE D3D (#171): hooked resolves smaller than this many bytes still land (LMA_HLE_LAND_BELOW,
+/// default 512 KB: the luminance targets the CPU reads for the exposure are 24 and 245 KB).
+fn hle_land_below() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("LMA_HLE_LAND_BELOW").ok().and_then(|v| v.parse().ok()).unwrap_or(512 << 10))
+}
+
 fn land_watch_default(env: Option<&str>) -> bool {
     match env {
         Some("1") => false,
@@ -4322,6 +4592,9 @@ static LAND_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 static RESOLVE_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 static PRESENT_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 static RESOLVE_USE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static HLE_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+/// HLE D3D (#171): resolves kept on the GPU without a read-back, and their bytes.
+static HLE_KEPT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Whether debug switch `name` is `1` (read once into `flag`), as LMA_ALIAS_LOG.
 fn debug_env(flag: &std::sync::OnceLock<bool>, name: &str) -> bool {
@@ -4449,6 +4722,19 @@ mod land_tests {
         assert!(!reuse_allowed(true, 11, 11, s, s), "the same frame: a second snapshot is needed");
         assert!(!reuse_allowed(false, 10, 11, s, s), "LMA_RESOLVE_REUSE=0");
         assert!(!reuse_allowed(true, 10, 11, s, (1280, 720, 6)), "another size");
+    }
+
+    /// M1a's keep-or-land choice: kept only inside a marked texture and from `below` bytes up (the
+    /// small luminance targets the CPU reads still land); unmarked resolves always land.
+    #[test]
+    fn hooked_resolves_stay_on_the_gpu_from_the_size_limit() {
+        let marked = [(0x1A00_0000, 0x1A3A_0000), (0x0100_0000, 0x0100_8000)];
+        assert!(hle_keeps(&marked, 0x1A00_0000, 4 << 20, 512 << 10), "a frame-sized target");
+        assert!(hle_keeps(&marked, 0x1A10_0000, 512 << 10, 512 << 10), "inside the texture, at the limit");
+        assert!(!hle_keeps(&marked, 0x1A3A_0000, 4 << 20, 512 << 10), "the texture's end is outside it");
+        assert!(!hle_keeps(&marked, 0x0100_0000, 24 << 10, 512 << 10), "a luminance target lands");
+        assert!(!hle_keeps(&marked, 0x0200_0000, 4 << 20, 512 << 10), "not marked");
+        assert!(!hle_keeps(&[], 0x1A00_0000, 4 << 20, 0), "no hooked Resolve this frame");
     }
 
     #[test]

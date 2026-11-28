@@ -40,6 +40,13 @@ pub mod fmt;
 pub(crate) mod par;
 pub mod gpu;
 pub mod hooks;
+pub mod hle_gfx;
+pub mod hle_commit;
+pub mod hle_cull;
+pub mod hle_crt;
+pub mod hle_shader;
+pub mod hle_material;
+pub mod hle_mesh;
 #[cfg(feature = "wgpu")]
 pub mod gpu_wgpu;
 pub mod input;

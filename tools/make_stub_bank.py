@@ -28,7 +28,9 @@ def rename(blob, old, new):
     out = bytearray(blob)
     i = out.find(o)
     while i >= 0:
-        out[i:i + len(o)] = n.ljust(len(o), b"\0") if len(n) <= len(o) else n
+        # over the field in place: a longer name runs into the field's NUL padding (assigning a
+        # longer slice would insert bytes and move everything after it)
+        out[i:i + max(len(o), len(n))] = n.ljust(len(o), b"\0")
         i = out.find(o, i + 1)
     return out
 
@@ -45,9 +47,12 @@ def main(donor, new, out):
         files[f"{new}.{ext}"] = bytes(data)
     a.names = list(files)
     a.files = files
-    open(out, "wb").write(a.build())
+    with open(out, "wb") as f:
+        f.write(a.build())
     print(f"{out}: {[(n, len(d)) for n, d in files.items()]}")
 
 
 if __name__ == "__main__":
+    if len(sys.argv) != 4:
+        sys.exit("usage: python make_stub_bank.py <donor.mng> <NEWNAME> <out.mng>")
     main(*sys.argv[1:4])

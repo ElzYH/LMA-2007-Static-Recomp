@@ -55,7 +55,38 @@ source files (the game's assertion strings carry its .cpp paths).
 
 | system | readable now | % rewritten | scaffolding left |
 |---|---|---|---|
-| renderer | the wgpu backend (Metal/Vulkan/DX12), the PM4 command processor, EDRAM surfaces and resolves; HLE D3D (#171) hooks the D3D entry points: observe-only on main (#729), native DrawIndexedVertices/SetTexture/filters (#731) and the effect-state commit's float loops (#843) in drafts; single-pass rendering (`LMA_SINGLE_PASS`, the band replay collapsed to one pass, #876) in test | 6.7% hooked (6 of 89) | the game's D3D runtime (state setters, the commit, the tiled replay) and the Xenos command stream it writes; the CP/EDRAM path is the fallback until the HLE path draws every frame |
+| renderer | the wgpu backend (Metal/Vulkan/DX12), the PM4 command processor, EDRAM surfaces and resolves; HLE D3D (#171) hooks the D3D entry points: observe-only on main (#729), native DrawIndexedVertices/SetTexture/filters (#731) and BeginVertices (the menus' immediate-mode draws, `LMA_HLE_BEGIN`) and the effect-state commit's float loops (#843) in drafts; single-pass rendering (`LMA_SINGLE_PASS`, the band replay collapsed to one pass, #876) in test | 6.7% hooked (6 of 89) | the game's D3D runtime (state setters, the commit, the tiled replay) and the Xenos command stream it writes; the CP/EDRAM path is the fallback until the HLE path draws every frame |
+
+**The effect framework, natively (3 Nov, `mac/hle-setparam`, `LMA_HLE_COMMIT=1`).** The match thread's
+effect work, function by function, each with a `=check` mode that runs the game's function and the
+native one from the same state and compares their writes:
+
+| module | functions | host cycles/frame (night match) |
+|---|---|---|
+| `hle_commit.rs` | effect-state commit 0x82381f68 (float, int and bool loops), technique select 0x823bf000, set-parameter 0x823233a0 and its setters, sampler cache 0x823b0020, structured sets 0x8238a798 / 0x8238a3e8, 4x4 multiply 0x823b1120, matrix-array set 0x823d1930 | 28.4 M -> 4.84 M |
+| `hle_mesh.rs` | tangent frames 0x823c9460 | -> 4.10 M |
+| `hle_material.rs` | material state-block apply 0x8222d948, its render-state and sampler-state leaves | -> 3.40 M |
+| `hle_cull.rs` | frustum test 0x823b4f58, vector transform 0x823b0fc0 | -> 3.34 M |
+| `hle_shader.rs` | SetPixelShader 0x823302a0, SetVertexShader 0x823305a8 (the packet's top bit from the stack word the game leaves there) | -17% cycles, -14% instructions vs the cull build (same-load A/B, 2 rounds: 3.65 -> 3.01 M) |
+| `hle_crt.rs` | strncpy 0x82526180 | (with the shader sets). A native memcpy 0x82526210 was tried and dropped: +3% cycles, +4% instructions a frame (2 rounds, night match) |
+| `hooks.rs` (`begin_vertices_native`) | BeginVertices 0x823393d0, the menus' immediate-mode draws, under predicated tiling too (`LMA_HLE_BEGIN=0` off) | day screen: -10% cycles, -7% instructions a frame (career_adv4, 2 rounds: 1.95 -> 1.76 M); 97.7% of calls native |
+
+What's left on that thread is mostly the register model's copies (`hle_gfx::Model`, about 10% of
+host time, all memory latency: fewer instructions there didn't change cycles) and the draw
+0x823d16f8. The next step is the renderer reading the device shadow directly (M3), not more copies.
+Trap: at a `bctrl` the recompiler inlines the likely targets, so routing those calls through
+`rec::call` is slower than the game. Port the leaves instead.
+Menu text (4 Nov, #171), measured and not kept. The line measure 0x823d33b8 natively passes its check
+(600,000 compared, 0 differ) but saves nothing (career_adv4: 1.85-1.89 vs 1.85-1.87 M cycles a frame;
+branch mac/hle-text). The flush 0x823c27a0's vertex loop is straight-line recompiled code that Rust
+would repeat load for load, and its costly callees are native already. Only the layout 0x823d4500 as
+a whole (glyph loop, measure, flushes) could pay, and menus already run at 59 fps.
+
+The other threads (#844, 3 Nov, real time, night match): the render and wgpu encoder threads spend
+about 0.31 cores spinning on wgpu-core's locks. About 90% of the render thread's wgpu calls are the
+emulated resolve path (per-resolve buffers and textures created, written and dropped: `resolve`,
+`swizzle`, `clear_depth`). Single-pass rendering with a native EndTiling (#892) deletes most of it,
+and that is the battery step for a match. Menus already cost about 0.3 cores.
 
 ### 3. Platform layer
 

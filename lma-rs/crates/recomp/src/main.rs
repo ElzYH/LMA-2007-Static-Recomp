@@ -153,8 +153,13 @@ fn switch_targets(text: &str) -> Vec<u32> {
     out
 }
 
-/// The mods' run-time values `translate` may emit (#145: the IR keeps such an op's text).
-const MOD_VALUES: [&str; 9] = ["base_year()", "subs_limit()", "value_cap()", "value_unit()", "wage_budget_cap()", "offer_cap()", "wage_offer_cap()", "formation_roles", "formation_names"];
+/// Whether `translate`'s text reads a mod's run-time value, so the IR must keep the text (a
+/// helper) instead of its plain op, which would bake in the disc's immediate. Every such hook is
+/// a call with no arguments (`base_year()`, `value_floor()`, `formation_ids_hi()`, ...) or a
+/// tunable (`tune(...)`, #870); a hand-kept list of names missed the tunables and seven hooks.
+fn reads_mod_value(text: &str) -> bool {
+    text.contains("()") || text.contains("tune(")
+}
 
 pub(crate) fn translate(pc: u32, w: u32) -> Option<String> {
     if let Some(s) = translate_vmx(w) {
@@ -182,14 +187,16 @@ pub(crate) fn translate(pc: u32, w: u32) -> Option<String> {
     };
     // a moddable number (#870): the immediate comes from guest::tune's table, set by mod.toml's [tune]
     if let Some(i) = guest::tune::at(pc, w) {
+        // by name, not index: parts generated before a change to the table can't read another key
+        let t = format!("tune(const{{guest::tune::idx(\"{}\")}})", guest::tune::TUNABLES[i].name);
         let (crf, l) = (bits(w, 6, 8), bits(w, 10, 10) == 1);
         return Some(match w >> 26 {
-            7 => format!("mulli(c,{d},{a},tune({i}));"),
-            8 => format!("subfic(c,{d},{a},tune({i}) as u64);"),
-            10 => format!("cmpli(c,{crf},{l},{a},tune({i}) as u64);"),
-            11 => format!("cmpi(c,{crf},{l},{a},tune({i}));"),
-            14 => format!("addi(c,{d},{a},tune({i}));"),
-            24 => format!("ori(c,{a},{d},tune({i}) as u64);"),
+            7 => format!("mulli(c,{d},{a},{t});"),
+            8 => format!("subfic(c,{d},{a},{t} as u64);"),
+            10 => format!("cmpli(c,{crf},{l},{a},{t} as u64);"),
+            11 => format!("cmpi(c,{crf},{l},{a},{t});"),
+            14 => format!("addi(c,{d},{a},{t});"),
+            24 => format!("ori(c,{a},{d},{t} as u64);"),
             op => panic!("tunable {} at {pc:#x}: opcode {op} is not supported", guest::tune::TUNABLES[i].name),
         });
     }
@@ -660,8 +667,8 @@ fn main() {
 
     let (mut native, mut fallback) = (0u64, 0u64);
     let mut funcs: Vec<Func> = Vec::new();
-    // LMA_RECOMP_IR=1 (#145 M1): blocks emitted over host locals by the IR emitter
-    let ir_emit = std::env::var("LMA_RECOMP_IR").as_deref() == Ok("1");
+    // the IR emitter (#145): blocks emitted over host locals; on by default, LMA_RECOMP_IR=0 is the old emitter
+    let ir_emit = ir_on(std::env::var("LMA_RECOMP_IR").ok().as_deref());
     // LMA_RECOMP_IR_RANGE=<lo hex>-<hi hex> (bisecting an IR difference): only functions starting in
     // [lo, hi) use the IR emitter
     let ir_range = std::env::var("LMA_RECOMP_IR_RANGE").ok().and_then(|v| {
@@ -717,10 +724,9 @@ fn main() {
                 if matches!(w >> 26, 2 | 3) {
                     native += 1;
                     let before = code.len();
-                    let mut op = ir::decode(w, pc);
-                    op.kind = ir::Kind::Helper; // the condition natively; a hit leaves through the interpreter
-                    op.defs = ir::Regs::NONE;
-                    ops.push((op, String::new()));
+                    // ir::decode gives Kind::Branch: the IR emitter tests the condition on its locals and
+                    // stores them only when the trap fires (#145)
+                    ops.push((ir::decode(w, pc), String::new()));
                     let _ = write!(code, "if trap_hit(c,{},{},{},{}){{interp(c,m,{pc:#x},{w:#x})?;}}", bits(w, 6, 10), bits(w, 11, 15), (w & 0xFFFF) as i16 as i64, w >> 26 == 3);
                     let _ = write!(stepped, "{}*b-=1;if *b<=0{{return Ok({:#x})}}", &code[before..], pc + 4);
                     ops.last_mut().unwrap().1 = code[before..].to_string();
@@ -754,7 +760,7 @@ fn main() {
                 }
                 // a mod patch: the text reads a mod value at run time (base_year() at every year site,
                 // subs and caps at theirs), which the IR's plain op wouldn't: the text, as a helper
-                if op.kind == ir::Kind::Native && MOD_VALUES.iter().any(|f| text.contains(f)) {
+                if op.kind == ir::Kind::Native && reads_mod_value(&text) {
                     op.kind = ir::Kind::Helper;
                 }
                 if op.kind == ir::Kind::Interp && !text.starts_with("interp(") {
@@ -1085,9 +1091,21 @@ fn main() {
     );
 }
 
+/// `LMA_RECOMP_IR`: the IR emitter unless it is "0" (on by default since v1.0-rc7's gates, #1001).
+fn ir_on(v: Option<&str>) -> bool {
+    v != Some("0")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ir_emitter_is_on_unless_turned_off() {
+        assert!(ir_on(None));
+        assert!(ir_on(Some("1")));
+        assert!(!ir_on(Some("0")));
+    }
 
     const PC: u32 = 0x8200_1000;
 
@@ -1101,6 +1119,36 @@ mod tests {
         assert_eq!(branch_info(0x4E80_0420, PC), Some(None), "bctr");
         assert_eq!(branch_info(0x4400_0002, PC), Some(None), "sc");
         assert_eq!(branch_info(0x3863_0001, PC), None, "addi is not a branch");
+    }
+
+    /// misses.txt: the first word of each line, with or without 0x; other lines are skipped.
+    #[test]
+    fn misses_file() {
+        let t = "0x82001000 12 calls\n82001010\n\n# a note\n0x8200102c\n";
+        assert_eq!(misses(t), [0x8200_1000, 0x8200_1010, 0x8200_102c]);
+        assert!(misses("").is_empty());
+    }
+
+    /// A XenonAnalyse TOML: only the words inside `labels = [ ... ]` lists, on one line or several;
+    /// `base` and `default` are not targets, and a word that isn't 8 hex digits is skipped.
+    #[test]
+    fn switch_targets_are_the_labels() {
+        let t = "[[switch]]\nbase = 0x82001234\nr = 11\ndefault = 0x82001300\nlabels = [\n    0x82001250,\n    0X8200126C,\n    0x10,\n]\n\n[[switch]]\nbase = 0x82002000\nlabels = [0x82002010, 0x82002020]\n";
+        assert_eq!(switch_targets(t), [0x8200_1250, 0x8200_126c, 0x8200_2010, 0x8200_2020]);
+        assert!(switch_targets("base = 0x82001234\n").is_empty());
+    }
+
+    /// The words `Cpu::exec` hands to its VMX routine: opcode 4 and opcode 31's lv*/stv*, not
+    /// opcode 31's other loads and not unknown words.
+    #[test]
+    fn vector_words() {
+        assert!(is_vector(0x1000_000a), "vaddfp");
+        assert!(is_vector(0x7c00_08ce), "lvx");
+        assert!(is_vector(0x7c00_01ce), "stvx");
+        assert!(!is_vector(0x7c63_2214), "add");
+        assert!(!is_vector(0x7c63_202e), "lwzx");
+        assert!(!is_vector(0x8063_0000), "lwz");
+        assert!(!is_vector(0xffff_ffff), "unknown");
     }
 
     #[test]
@@ -1132,6 +1180,20 @@ mod tests {
         assert_eq!(translate(0, 0x3880_07D7).as_deref(), Some("addi(c,4,0,2007);"), "li r4,2007 stays");
         assert_eq!(translate(0x8222_1090, 0x3860_07D6).as_deref(), Some("addi(c,3,0,2006);"), "the pitch's resource id 2006 stays");
         assert_eq!(translate(0x820d_79d4, 0x3880_07D6).as_deref(), Some("addi(c,4,0,2006);"), "the switch arm's id 2006 stays");
+    }
+
+    /// A fired twi leaves with every register in Cpu (mac3, #1001): a local written before the
+    /// trap (r5 here) is stored inside the trap's branch, ahead of the interpreter, not only rA.
+    #[test]
+    fn a_trap_stores_the_written_locals_before_it_fires() {
+        let pc = 0x8200_0000;
+        let addi = (14 << 26) | (5 << 21) | 1; // addi r5,r0,1 (li r5,1)
+        let twi = (3 << 26) | (4 << 21) | (3 << 16); // twi 4 (eq),r3,0: a guard on r3
+        let ops = vec![(crate::ir::decode(addi, pc), String::new()), (crate::ir::decode(twi, pc + 4), String::new())];
+        assert_eq!(ops[0].0.kind, crate::ir::Kind::Native, "li is native");
+        let body = crate::emit::block(&[crate::emit::Seg { ops: &ops, count: 2, next: crate::emit::Next::Tail }], "0x82000008");
+        let (branch, store, interp) = (body.find("if (").expect("the trap's branch"), body.find("c.gpr[5]=r5;").expect("r5 stored"), body.find("interp(").unwrap());
+        assert!(branch < store && store < interp, "r5 is stored in the trap's branch before the interpreter runs: {body}");
     }
 
     /// Inline caching (#171 / #145): a bctrl block at a hot site gets an arm per leaf target (the
@@ -1187,22 +1249,49 @@ mod tests {
     fn value_unit_sites_translate() {
         assert_eq!(translate(0x8220_e200, 0x1FC3_03E8).as_deref(), Some("mulli(c,30,3,value_unit());"), "mulli r30,r3,1000 after the getter");
         assert_eq!(translate(0x8215_da98, 0x1FE3_03E8).as_deref(), Some("mulli(c,31,3,value_unit());"));
-        assert_eq!(translate(0x8218_83d8, 0x1D7F_0023).as_deref(), Some("mulli(c,11,31,tune(0));"), "a tunable (#870): prime_wage_premium");
-        assert_eq!(translate(0x8218_8ae4, 0x2F0B_0010).as_deref(), Some("cmpi(c,6,false,11,tune(5));"), "a second site of the same number (sale_min_squad)");
-        assert_eq!(translate(0x8218_914c, 0x23CA_00A0).as_deref(), Some("subfic(c,30,10,tune(9) as u64);"), "subfic (bid_pct_top_low)");
+        assert_eq!(translate(0x8218_83d8, 0x1D7F_0023).as_deref(), Some("mulli(c,11,31,tune(const{guest::tune::idx(\"prime_wage_premium\")}));"), "a tunable (#870): prime_wage_premium");
+        assert_eq!(translate(0x8218_8ae4, 0x2F0B_0010).as_deref(), Some("cmpi(c,6,false,11,tune(const{guest::tune::idx(\"sale_min_squad\")}));"), "a second site of the same number (sale_min_squad)");
+        assert_eq!(translate(0x8218_914c, 0x23CA_00A0).as_deref(), Some("subfic(c,30,10,tune(const{guest::tune::idx(\"bid_pct_top_low\")}) as u64);"), "subfic (bid_pct_top_low)");
         assert_eq!(translate(0x8218_83dc, 0x1D7F_0023).as_deref(), Some("mulli(c,11,31,35);"), "the same word elsewhere: baked in");
         assert_eq!(translate(0x8218_83d8, 0x1D7F_0024).as_deref(), Some("mulli(c,11,31,36);"), "another word at the site: baked in");
         assert_eq!(translate(0x8211_dcd8, 0x2F1F_03E8).as_deref(), Some("cmpi(c,6,false,31,value_floor());"), "the setter's cmpwi r31,1000");
     }
 
-    /// #870: every tunable instruction, at each of its sites, loads its number from `tune(i)`.
+    /// #870: every tunable instruction, at each of its sites, loads its number from `tune(i)`, named in the code.
     #[test]
     fn every_tunable_site_translates_to_its_slot() {
         for (i, t) in guest::tune::TUNABLES.iter().enumerate().filter(|(_, t)| matches!(t.kind, guest::tune::Kind::Imm(_))) {
             for (site, word) in guest::tune::sites(t) {
                 let got = translate(site, word).unwrap_or_default();
-                assert!(got.contains(&format!("tune({i})")), "{} at {site:#x}: {got}", t.name);
+                assert!(got.contains(&format!("tune(const{{guest::tune::idx(\"{}\")}})", t.name)) && guest::tune::idx(t.name) == i, "{} at {site:#x}: {got}", t.name);
             }
+        }
+    }
+
+    /// With IR parts (#1020) every site that reads a mod value keeps its text: each tunable
+    /// (#870) and each run-time hook, not only the names a list remembered. Plain ops don't.
+    #[test]
+    fn every_mod_site_keeps_its_text_under_the_ir() {
+        let mut sites: Vec<(u32, u32)> = vec![
+            (0x822d_c7a8, 0x3D60_8202), // formation_ids_hi
+            (0x822d_c7b0, 0x396B_7DCC), // formation_ids_lo
+            (0x8219_1ba8, 0x3D60_8201), // formation_spots_hi
+            (0x8232_6248, 0x396B_CD38), // formation_order_lo
+            (0x8211_dcd8, 0x2F1F_03E8), // value_floor
+            (0x8213_c958, 0x2F0B_001C), // draw_fill_first
+            (0x8218_8d24, 0x6063_86A0), // ai_signing_wage_cap
+            (0, 0x3880_07D6),           // base_year
+        ];
+        for t in guest::tune::TUNABLES.iter().filter(|t| matches!(t.kind, guest::tune::Kind::Imm(_))) {
+            sites.extend(guest::tune::sites(t));
+        }
+        for (pc, w) in sites {
+            let text = translate(pc, w).unwrap_or_default();
+            assert!(super::reads_mod_value(&text), "{pc:#x} {w:#010x}: {text}");
+        }
+        for w in [0x3860_0001u32, 0x7C63_2214, 0x2F03_0000] {
+            let text = translate(0x8200_0000, w).unwrap();
+            assert!(!super::reads_mod_value(&text), "a plain op: {text}");
         }
     }
 

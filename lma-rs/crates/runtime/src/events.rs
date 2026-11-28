@@ -13,6 +13,9 @@ pub const CAPACITY: usize = 4000;
 pub const REPEATS: usize = 6;
 /// ... within this many seconds of game time.
 pub const REPEAT_WINDOW: f64 = 10.0;
+/// Banks whose sounds follow the player's presses (the menus' clicks): logged, never a repeat
+/// (the maintainer's 30 Oct session wrote three reports by itself while moving through the menus).
+pub const PRESS_BANKS: [&str; 1] = ["MENU/"];
 
 /// One event: game time in seconds and what happened.
 #[derive(Clone, Debug, PartialEq)]
@@ -28,8 +31,10 @@ pub struct Log {
     recent: std::collections::HashMap<String, VecDeque<f64>>,
     /// Repeats found and not yet taken by `take_repeat`.
     repeats: Vec<String>,
-    /// Keys already reported as repeating: each is reported once a session.
+    /// Keys already flagged as repeating: each is flagged once a session.
     reported: std::collections::HashSet<String>,
+    /// A repeat was handed out for a report: the app writes one by itself once a session.
+    handed: bool,
 }
 
 impl Log {
@@ -44,13 +49,19 @@ impl Log {
     /// REPEAT_WINDOW seconds. Game time can jump back (a state loaded): older starts are dropped.
     pub fn sound(&mut self, secs: f64, key: &str) {
         self.note(secs, format!("sound {key}"));
+        if PRESS_BANKS.iter().any(|b| key.starts_with(b)) {
+            return;
+        }
         let starts = self.recent.entry(key.to_string()).or_default();
         starts.retain(|&t| t <= secs && secs - t <= REPEAT_WINDOW);
         starts.push_back(secs);
         if starts.len() >= REPEATS && self.reported.insert(key.to_string()) {
             let msg = format!("sound {key} started {} times in {REPEAT_WINDOW:.0} s", starts.len());
             self.note(secs, format!("REPEAT {msg}"));
-            self.repeats.push(msg);
+            if !self.handed {
+                self.handed = true;
+                self.repeats.push(msg);
+            }
         }
     }
 
@@ -109,6 +120,25 @@ mod tests {
         // reported once a session
         l.sound(107.8, "English_1/ENGLISH1_LONGBALL_024");
         assert_eq!(l.take_repeat(), None);
+    }
+
+    /// the maintainer's 30 Oct menus: clicks follow presses, so they are logged but no repeat; and a second
+    /// looping sound is flagged in the log without asking for another report.
+    #[test]
+    fn menu_clicks_are_no_repeat_and_one_report_a_session() {
+        let mut l = Log::default();
+        for k in 0..12 {
+            l.sound(14.4 + 0.5 * k as f64, "MENU/bp_tog_LR");
+        }
+        assert_eq!(l.take_repeat(), None);
+        assert_eq!(l.dump().matches("sound MENU/bp_tog_LR").count(), 12);
+        for k in 0..6 {
+            l.sound(30.0 + k as f64, "English_1/ENGLISH1_LONGBALL_024");
+            l.sound(30.5 + k as f64, "English_1/ENGLISH1_LONGBALL_025");
+        }
+        assert!(l.take_repeat().is_some_and(|r| r.contains("LONGBALL_024")));
+        assert_eq!(l.take_repeat(), None);
+        assert!(l.dump().contains("REPEAT sound English_1/ENGLISH1_LONGBALL_025"));
     }
 
     #[test]

@@ -2,13 +2,12 @@
 """Draws that differ for one frame only (#205), from an LMA_DRAW_TRACE file.
 
     tools/draw_trace_diff.py <trace> <frame> [<frame> ...]
-    tools/draw_trace_diff.py --selftest
 
 <frame> is a presented frame in LMA_FRAME_DIR's numbering (the command processor's count). The
 trace's render-thread frames are matched to it through the offset seen most often between the two
 counters. For each frame, prints the draws (by index in the frame) whose shader, float-constant or
 texture hashes differ from both neighbouring frames while the neighbours agree: the draw that went
-wrong for one frame.
+wrong for one frame. Tests: tools/test_draw_trace_diff.py
 """
 import collections, struct, sys
 
@@ -41,29 +40,9 @@ def one_frame_draws(by_frame, r):
     return [(i, [n for n, x, y in zip(FIELDS, a[i], b[i]) if x != y]) for i in sorted(b) if i in a and i in c and a[i] == c[i] and b[i] != a[i]]
 
 
-def selftest():
-    # 5 render frames of 4 draws (CP frames 100 ahead); draw 2's pixel constants change in frame 3
-    # only, draw 1's vertex shader from frame 3 on (a lasting change, not a glitch)
-    data = b''
-    for f in range(1, 6):
-        for i in range(4):
-            h = [10 + i, 20 + i, 30 + i, 40 + i, 50 + i]
-            if f == 3 and i == 2:
-                h[3] = 99
-            if f >= 3 and i == 1:
-                h[0] = 77
-            data += struct.pack('<8I', f, f + 100, i, *h)
-    by_frame, off, n = load(data)
-    assert (off, n, len(by_frame)) == (100, 20, 5), (off, n)
-    assert one_frame_draws(by_frame, 3) == [(2, ['pfloat'])], one_frame_draws(by_frame, 3)
-    assert one_frame_draws(by_frame, 2) == [] and one_frame_draws(by_frame, 4) == []
-    assert one_frame_draws(by_frame, 5) is None
-    print('selftest ok: only the one-frame change is named')
-
-
 def main():
-    if sys.argv[1:] == ['--selftest']:
-        return selftest()
+    if len(sys.argv) < 2 or sys.argv[1].startswith('--'):
+        sys.exit(__doc__)
     path, frames = sys.argv[1], [int(x) for x in sys.argv[2:]]
     by_frame, off, n = load(open(path, 'rb').read())
     if off is None:

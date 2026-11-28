@@ -305,11 +305,25 @@ pub fn input(
     }
 }
 
+/// The launcher screenshot has been captured (`shot`): set by the capture observer, read by the
+/// system, which quits two updates later.
+static SHOT_CAPTURED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// LMA_LAUNCHER_SHOT=<png> (checking the launcher's layout without a person, #655): once the
 /// launcher has been shown for a second, the window as drawn is saved to <png> and the app quits.
-pub fn shot(mut commands: Commands, l: Res<Launcher>, time: Res<Time>, mut wanted: Local<Option<Option<PathBuf>>>, mut taken: Local<bool>) {
+/// The quit comes two updates after the capture, not from the capture observer: `save_to_disk`
+/// is another observer of the same event and the exit's could run first, which left a 29-byte PNG
+/// on the PC (#685).
+pub fn shot(mut commands: Commands, l: Res<Launcher>, time: Res<Time>, mut wanted: Local<Option<Option<PathBuf>>>, mut taken: Local<bool>, mut after: Local<u32>, mut exit: MessageWriter<AppExit>) {
     // the variable is read once, not every frame of the session
     let Some(path) = wanted.get_or_insert_with(|| std::env::var_os("LMA_LAUNCHER_SHOT").map(PathBuf::from)).clone() else { return };
+    if SHOT_CAPTURED.load(std::sync::atomic::Ordering::Relaxed) {
+        *after += 1;
+        if *after >= 2 {
+            exit.write(AppExit::Success);
+        }
+        return;
+    }
     if *taken || l.pending.is_none() || time.elapsed_secs() < 1.0 {
         return;
     }
@@ -318,9 +332,18 @@ pub fn shot(mut commands: Commands, l: Res<Launcher>, time: Res<Time>, mut wante
     commands
         .spawn(Screenshot::primary_window())
         .observe(save_to_disk(PathBuf::from(path)))
-        .observe(|_: On<ScreenshotCaptured>, mut exit: MessageWriter<AppExit>| {
-            exit.write(AppExit::Success);
+        .observe(|c: On<ScreenshotCaptured>| {
+            if c.image.data.as_deref().is_some_and(blank) {
+                warn!("LMA_LAUNCHER_SHOT: the capture is all black: macOS draws no windows while the screen is locked or the display asleep (a locked Mac gave black shots on 29 Oct and 2 Nov); unlock it and run again");
+            }
+            SHOT_CAPTURED.store(true, std::sync::atomic::Ordering::Relaxed)
         });
+}
+
+/// A captured frame (4 bytes a pixel) with nothing drawn: every colour byte is zero, whatever
+/// the alpha. The launcher always draws its box, so this is a window that was never presented.
+pub fn blank(rgba: &[u8]) -> bool {
+    rgba.chunks_exact(4).all(|p| p[..3] == [0, 0, 0])
 }
 
 /// `text` in lines of at most `width` characters, broken at spaces (a word longer than the width
@@ -599,6 +622,16 @@ mod tests {
         dir
     }
 
+    /// An unpresented window (a locked screen) captures as all-zero colour; the launcher's box never
+    /// does.
+    #[test]
+    fn a_black_capture_is_blank_and_the_launcher_box_is_not() {
+        assert!(blank(&[0, 0, 0, 255, 0, 0, 0, 0]));
+        // the box's colour (0.05, 0.12, 0.08) in sRGB bytes
+        assert!(!blank(&[0, 0, 0, 255, 13, 31, 20, 235]));
+        assert!(blank(&[]));
+    }
+
     /// A hold moves once, waits DELAY, then moves every EVERY; a new direction or a release starts
     /// over.
     #[test]
@@ -725,6 +758,77 @@ mod tests {
         assert_eq!(rows[1].1, Choice::Version { id: Some("fc27a".into()), desc: String::new() });
         assert_eq!(rows[2].1, Choice::Version { id: None, desc: "as shipped".into() });
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A long states folder: Continue, New boot, then only the 8 newest states.
+    #[test]
+    fn starts_list_at_most_eight_states() {
+        let dir = temp("starts8");
+        // explicit mtimes a minute apart, so a filesystem with 1 s mtimes orders them too
+        let t0 = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for i in 0..11 {
+            let p = dir.join(format!("s{i:02}.state"));
+            std::fs::write(&p, b"x").unwrap();
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(t0 + std::time::Duration::from_secs(60 * i)).unwrap();
+        }
+        std::fs::write(dir.join("quick.state"), b"x").unwrap();
+        let labels: Vec<String> = starts(&dir, None).into_iter().map(|(l, _)| l).collect();
+        assert_eq!(labels.len(), 2 + 8);
+        assert_eq!(labels[2], "Load state: s10", "newest first");
+        assert_eq!(labels[9], "Load state: s03", "the three oldest left out");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A menu.txt row with no label shows its id; spaces around the fields are trimmed; '+' is kept
+    /// without being a mod space.
+    #[test]
+    fn a_menu_row_without_a_label_shows_its_id() {
+        let dir = temp("menu-id");
+        let valid = vec![("fc27".to_string(), "x".to_string())];
+        std::fs::write(dir.join("menu.txt"), "  fc27 |  | trimmed \n+|Vanilla+\n").unwrap();
+        let rows = versions(&dir, &valid);
+        assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["fc27", "Vanilla+"]);
+        assert_eq!(rows[0].1, Choice::Version { id: Some("fc27".into()), desc: "trimmed".into() });
+        assert_eq!(rows[1].1, Choice::Version { id: Some(PLUS.into()), desc: String::new() });
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A menu.txt saved with Windows line endings reads the same; a description may hold '|'.
+    #[test]
+    fn a_crlf_menu_file_and_a_bar_in_the_description() {
+        let dir = temp("menu-crlf");
+        let valid = vec![("fc27".to_string(), "x".to_string())];
+        std::fs::write(dir.join("menu.txt"), "# comment\r\nfc27|FC 27|squads | money\r\n\r\n+|Original game+\r\n-|Original game\r\n").unwrap();
+        let rows = versions(&dir, &valid);
+        assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["FC 27", "Original game+", "Original game"]);
+        assert_eq!(rows[0].1, Choice::Version { id: Some("fc27".into()), desc: "squads | money".into() });
+        assert_eq!(rows[2].1, Choice::Version { id: None, desc: String::new() });
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The three kinds of version: the original game (None), the original game+ ('+', no mod
+    /// space, the original's states folder) and a mod space (its own folder).
+    #[test]
+    fn what_each_kind_of_version_means() {
+        let root = Path::new("/s");
+        assert!(!enhanced(None));
+        assert!(enhanced(Some(PLUS)) && enhanced(Some("fc27")));
+        assert_eq!(mod_space_of(None), None);
+        assert_eq!(mod_space_of(Some(PLUS)), None);
+        assert_eq!(mod_space_of(Some("fc27")), Some("fc27"));
+        assert_eq!(states_dir(root, None), root);
+        assert_eq!(states_dir(root, Some(PLUS)), root);
+        assert_eq!(states_dir(root, Some("fc27")), root.join("fc27"));
+    }
+
+    #[test]
+    fn wrapping_counts_characters_and_keeps_long_words_whole() {
+        // a word longer than the width stands on its own line, unbroken
+        assert_eq!(wrapped("a Kaiserslautern b", 6, ""), "a\nKaiserslautern\nb\n");
+        // characters, not bytes: "FC München" is 10 characters (11 bytes), so it fits a width of 10
+        assert_eq!(wrapped("FC München", 10, ""), "FC München\n");
+        // a line exactly the width fits; runs of spaces and newlines count as one break
+        assert_eq!(wrapped("abc  def\n ghi", 7, "> "), "> abc def\n> ghi\n");
     }
 
     /// Without menu.txt: every mod space newest first, then the original game.

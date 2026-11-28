@@ -14,7 +14,8 @@
 //! `start_native` (#772, `LMA_NATIVE_AUDIO=2`): the device pulls its sound straight from the host
 //! XACT engine (`runtime::native_audio::mix`) at the device's own clock, so no game stall can
 //! starve it and no cushion is needed; the game's play / stop calls take effect at the next
-//! callback.
+//! callback. While a movie plays (the intro, the attract loop: their sound isn't XACT) it plays
+//! the game's own frames instead (`native_source`).
 
 use bevy::prelude::{info, warn};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -163,9 +164,9 @@ pub fn start(out: Arc<Mutex<VecDeque<[f32; 2]>>>, underruns: Arc<AtomicU64>) -> 
 
 /// Starts the output with the host XACT engine as its source (#772, `LMA_NATIVE_AUDIO=2`); the
 /// game's audio callback schedule then stops taking frames from it.
-pub fn start_native() -> Option<Output> {
+pub fn start_native(game: Arc<Mutex<VecDeque<[f32; 2]>>>) -> Option<Output> {
     let out = open(move |step| {
-        let mut player = NativePlayer::new(Box::new(runtime::native_audio::mix), step);
+        let mut player = NativePlayer::new(native_source(runtime::native_audio::mix, runtime::native_audio::movie, game), step);
         move |data: &mut [f32], channels: usize| player.fill(data, channels)
     });
     runtime::native_audio::set_device_pulls(out.is_some());
@@ -174,6 +175,40 @@ pub fn start_native() -> Option<Output> {
 
 /// Where the native player's 48 kHz stereo comes from: adds the next frames into the slice.
 type Source = Box<dyn FnMut(&mut [[f32; 2]]) + Send>;
+
+/// Game frames queued before a movie's sound starts (~50 ms), and again after running dry: the
+/// game submits at its own pace, the device pulls at its own.
+const MOVIE_PREBUFFER: usize = 2_400;
+
+/// The native player's source (#772): the host engine's mix, or while `movie()` the game's own
+/// frames from `game` (a movie's sound comes from the game's mixer, not XACT), the host engine
+/// still advancing unheard so its cues keep their time. Outside a movie the game queues nothing.
+fn native_source(mut host: impl FnMut(&mut [[f32; 2]]) + Send + 'static, movie: impl Fn() -> bool + Send + 'static, game: Arc<Mutex<VecDeque<[f32; 2]>>>) -> Source {
+    let (mut playing, mut in_movie) = (false, false);
+    Box::new(move |out: &mut [[f32; 2]]| {
+        host(out);
+        if !movie() {
+            if in_movie {
+                // the movie's last frames don't wait for the next one
+                game.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            }
+            (playing, in_movie) = (false, false);
+            return;
+        }
+        in_movie = true;
+        let mut q = game.lock().unwrap_or_else(|p| p.into_inner());
+        playing |= q.len() >= MOVIE_PREBUFFER;
+        for s in out.iter_mut() {
+            *s = match q.pop_front().filter(|_| playing) {
+                Some(g) => g,
+                None => {
+                    playing = false;
+                    [0.0; 2]
+                }
+            };
+        }
+    })
+}
 
 /// Pulls 48 kHz stereo from the native mixer as the device asks for it, resampled linearly to
 /// the device's rate (`step` 48 kHz frames per device frame), clamped to full scale.
@@ -275,6 +310,39 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// In a movie the game's frames play (once enough are queued) and the host mix doesn't;
+    /// out of one the host mix plays again.
+    #[test]
+    fn a_movie_plays_the_game_frames() {
+        let movie = Arc::new(AtomicBool::new(false));
+        let game: Arc<Mutex<VecDeque<[f32; 2]>>> = Default::default();
+        let hosted = Arc::new(AtomicU64::new(0));
+        let (m, h) = (movie.clone(), hosted.clone());
+        let mut src = native_source(
+            move |out: &mut [[f32; 2]]| {
+                h.fetch_add(out.len() as u64, Ordering::Relaxed);
+                out.iter_mut().for_each(|s| *s = [0.5; 2]);
+            },
+            move || m.load(Ordering::Relaxed),
+            game.clone(),
+        );
+        let mut out = vec![[0.0; 2]; 256];
+        src(&mut out);
+        assert_eq!(out[0], [0.5; 2], "the host mix outside a movie");
+        movie.store(true, Ordering::Relaxed);
+        game.lock().unwrap().extend(std::iter::repeat([0.25, -0.25]).take(100));
+        src(&mut out);
+        assert_eq!(out[0], [0.0; 2], "silence until the game has queued enough");
+        game.lock().unwrap().extend(std::iter::repeat([0.25, -0.25]).take(MOVIE_PREBUFFER));
+        src(&mut out);
+        assert!(out.iter().all(|&s| s == [0.25, -0.25]), "the game's frames, not the host's");
+        assert_eq!(hosted.load(Ordering::Relaxed), 3 * 256, "the host engine kept advancing");
+        movie.store(false, Ordering::Relaxed);
+        src(&mut out);
+        assert_eq!(out[0], [0.5; 2]);
+        assert!(game.lock().unwrap().is_empty(), "what the movie left queued is dropped");
+    }
 
     /// The native player plays a cue's samples as the mixer makes them (the output device at
     /// 48 kHz: step 1), keeps pulling across refills, and at 96 kHz plays each sample twice as long.

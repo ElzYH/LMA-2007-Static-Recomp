@@ -106,6 +106,10 @@ pub trait RenderBackend: Send {
     /// Everything the GPU wrote to guest memory so far must be visible now (blocking).
     fn fence(&mut self, _mem: &mut dyn GuestMem) {}
 
+    /// Land the resolves kept on the GPU (HLE #171, skipped read-backs #864) whose bytes guest
+    /// memory would hold without them, before a save state, so the state carries them (#1029). Blocking.
+    fn land_kept(&mut self, _mem: &mut dyn GuestMem) {}
+
     /// The GPU writes submitted so far to guest physical [lo, hi) must be visible now (blocking
     /// only when one is still in flight).
     fn complete_range(&mut self, _mem: &mut dyn GuestMem, _lo: u32, _hi: u32) {}
@@ -123,6 +127,15 @@ pub trait RenderBackend: Send {
     /// The shaders the next `draw` passes may differ from the previous draw's (a shader was
     /// bound, a state loaded, skipped draws replayed). Until then they are the same slices.
     fn shaders_dirty(&mut self) {}
+
+    /// HLE D3D (#171): resolves into guest physical [lo, hi) until the next present go to a texture
+    /// the game made through D3D's Resolve, so their copies may stay on the GPU (no read-back).
+    fn resolve_dest(&mut self, _lo: u32, _hi: u32) {}
+
+    /// A native Resolve (HLE D3D, #171 M1b): the copy a copy draw (RB_MODECONTROL 6) makes, of
+    /// D3D's source rect `rect` (x0, y0, x1, y1, before the window offset), with the copy registers
+    /// in `regs`, without the draw's quad. Backends that don't take it make no copy.
+    fn resolve_rect(&mut self, _regs: &[u32], _mem: &mut dyn GuestMem, _rect: [i32; 4]) {}
 
     fn write_ticket(&self) -> u64 {
         0

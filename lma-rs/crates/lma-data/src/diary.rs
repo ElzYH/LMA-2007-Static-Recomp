@@ -544,6 +544,66 @@ mod tests {
         assert!(Season::parse(0, &[0; 12], &d).is_err(), "a short TW file");
     }
 
+    /// 0 = Sunday (1970-01-01 was a Thursday).
+    fn weekday(date: (i32, u32, u32)) -> i64 {
+        (days_from_civil(date) + 4).rem_euclid(7)
+    }
+
+    #[test]
+    fn day_counts_round_trip_across_centuries() {
+        // every day from 1900-01-01 to 2200-12-31 maps back to itself, one day apart
+        let (first, last) = (days_from_civil((1900, 1, 1)), days_from_civil((2200, 12, 31)));
+        let mut prev = civil_from_days(first - 1);
+        for z in first..=last {
+            let date = civil_from_days(z);
+            assert_eq!(days_from_civil(date), z, "{date:?}");
+            assert!(date > prev, "{prev:?} then {date:?}");
+            prev = date;
+        }
+        assert_eq!(days_from_civil((1970, 1, 1)), 0);
+        assert_eq!(days_from_civil((2000, 3, 1)), 11_017);
+        // leap years: 2000 and 2024 have 29 Feb, 1900 and 2100 don't
+        for (y, leap) in [(1900, false), (2000, true), (2024, true), (2026, false), (2100, false)] {
+            assert_eq!(civil_from_days(days_from_civil((y, 3, 1)) - 1), (y, 2, if leap { 29 } else { 28 }), "{y}");
+        }
+        // the weekdays #703 is about: 12 Aug 2006 a Saturday, 12 Aug 2026 a Wednesday
+        assert_eq!(weekday((2006, 8, 12)), 6);
+        assert_eq!(weekday((2026, 8, 12)), 3);
+    }
+
+    #[test]
+    fn packed_dates_round_trip_and_out_of_range_ones_are_refused() {
+        for years in 0..32 {
+            for m in 1..=12 {
+                for d in 1..=31 {
+                    let date = (FIRST_YEAR + years, m, d);
+                    assert_eq!(unpack_date(pack_date(date, FIRST_YEAR).unwrap(), FIRST_YEAR), date);
+                }
+            }
+        }
+        for bad in [(FIRST_YEAR - 1, 7, 1), (FIRST_YEAR + 32, 7, 1), (FIRST_YEAR, 0, 1), (FIRST_YEAR, 13, 1), (FIRST_YEAR, 7, 0), (FIRST_YEAR, 7, 32)] {
+            assert!(pack_date(bad, FIRST_YEAR).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_weekday_shift_keeps_every_weekday() {
+        // a date n days after 1 July of `from` and the date n + shift days after 1 July of `to`
+        // fall on the same weekday, for every pair of seasons 1990..2040; the shift stays in -3..=3
+        for from in 1990..2040 {
+            for to in 1990..2040 {
+                let shift = weekday_shift(from, to);
+                assert!((-3..=3).contains(&shift), "{from} -> {to}: {shift}");
+                for n in [0i64, 42, 200, 364] {
+                    let a = days_from_civil((from, 7, 1)) + n;
+                    let b = days_from_civil((to, 7, 1)) + n + shift;
+                    assert_eq!((a + 4).rem_euclid(7), (b + 4).rem_euclid(7), "{from} -> {to}, day {n}");
+                }
+            }
+        }
+        assert_eq!(weekday_shift(2006, 2006), 0);
+    }
+
     #[test]
     fn dates_and_the_weekday_shift() {
         for date in [(2006, 7, 1), (2008, 2, 29), (2026, 12, 31), (2027, 1, 1)] {

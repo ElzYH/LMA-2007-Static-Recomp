@@ -91,4 +91,21 @@ mod tests {
         assert!(std::fs::read_link(data.join("mods")).is_err(), "the player's own mods folder is kept");
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    /// The old app was deleted: its link dangles, and is re-pointed rather than kept as the
+    /// player's own folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_to_a_deleted_app_is_re_pointed() {
+        let d = temp("dangling");
+        let (gone, now, data) = (d.join("gone/Resources"), d.join("now/Resources"), d.join("data"));
+        std::fs::create_dir_all(gone.join("mods")).unwrap();
+        std::fs::create_dir_all(now.join("mods")).unwrap();
+        prepare(&data, &gone).unwrap();
+        std::fs::remove_dir_all(d.join("gone")).unwrap();
+        assert!(!data.join("mods").exists(), "dangling");
+        prepare(&data, &now).unwrap();
+        assert_eq!(std::fs::read_link(data.join("mods")).unwrap(), now.join("mods"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

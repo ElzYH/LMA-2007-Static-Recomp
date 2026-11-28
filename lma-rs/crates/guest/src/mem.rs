@@ -1162,6 +1162,37 @@ impl Memory {
         })
     }
 
+    /// The touched pages held copy-on-write (Apple: `mach_vm_read`, ~10 ms for 400 MB where
+    /// copying them stalls the game ~100-200 ms: the black box's saves were heard as a hitch every
+    /// 3 minutes). `CowPages::pages` copies them out, on another thread, as `snapshot_pages` would
+    /// have; the game's writes meanwhile copy only the pages they touch. None elsewhere.
+    #[cfg(target_vendor = "apple")]
+    pub fn snapshot_cow(&self) -> Option<CowPages> {
+        let touched = self.flat.touched();
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for i in (0..PAGES).filter(|&i| touched[i] && !Self::is_alias(i)) {
+            match runs.last_mut() {
+                Some((start, n)) if *start + *n == i => *n += 1,
+                _ => runs.push((i, 1)),
+            }
+        }
+        let mut cow = CowPages { runs: Vec::with_capacity(runs.len()) };
+        for (start, n) in runs {
+            let (mut data, mut count) = (0usize, 0u32);
+            // SAFETY: a range inside our own mapping; the kernel returns a copy-on-write copy
+            let r = unsafe { cow::mach_vm_read(cow::mach_task_self_, self.base as u64 + (start * PAGE) as u64, (n * PAGE) as u64, &mut data, &mut count) };
+            if r != 0 {
+                return None; // dropping `cow` frees the runs read so far
+            }
+            cow.runs.push((start as u32, data, count as usize));
+        }
+        Some(cow)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    pub fn snapshot_cow(&self) -> Option<CowPages> {
+        None
+    }
+
     #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows))]
     fn is_alias(page: usize) -> bool {
         (0xC000_0000 / PAGE..0xE000_0000 / PAGE).contains(&page)
@@ -1352,6 +1383,54 @@ impl MemReader {
         // meanwhile (as on the console), so they are copied through raw pointers, never borrowed.
         assert!(t as usize % PAGE + out.len() <= PAGE, "reader read crosses a page");
         unsafe { std::ptr::copy_nonoverlapping(p.add(t as usize & (PAGE - 1)), out.as_mut_ptr(), out.len()) }
+    }
+}
+
+
+/// Guest pages held copy-on-write (`Memory::snapshot_cow`): (first page, address, bytes) runs,
+/// freed when dropped.
+pub struct CowPages {
+    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+    runs: Vec<(u32, usize, usize)>,
+}
+
+// SAFETY: the runs are this process's own read-only copies, used by one owner at a time
+unsafe impl Send for CowPages {}
+
+impl CowPages {
+    /// (page index, 64 KB of bytes) of every page that is not all zero, in page order: what
+    /// `Memory::snapshot_pages` returns.
+    pub fn pages(&self) -> Vec<(u32, Vec<u8>)> {
+        let mut out = Vec::new();
+        for &(first, at, len) in &self.runs {
+            for k in 0..len / PAGE {
+                // SAFETY: inside the run the kernel mapped for us, alive until `drop`
+                let b = unsafe { std::slice::from_raw_parts((at + k * PAGE) as *const u8, PAGE) };
+                if b.iter().any(|&x| x != 0) {
+                    out.push((first + k as u32, b.to_vec()));
+                }
+            }
+        }
+        out
+    }
+}
+
+impl Drop for CowPages {
+    fn drop(&mut self) {
+        #[cfg(target_vendor = "apple")]
+        for &(_, at, len) in &self.runs {
+            // SAFETY: a region mach_vm_read gave us, freed once
+            unsafe { cow::mach_vm_deallocate(cow::mach_task_self_, at as u64, len as u64) };
+        }
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+mod cow {
+    unsafe extern "C" {
+        pub static mach_task_self_: u32;
+        pub fn mach_vm_read(task: u32, address: u64, size: u64, data: *mut usize, count: *mut u32) -> i32;
+        pub fn mach_vm_deallocate(task: u32, address: u64, size: u64) -> i32;
     }
 }
 

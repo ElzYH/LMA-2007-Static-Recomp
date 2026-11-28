@@ -1032,6 +1032,10 @@ fn run(path: &str, limit: u64, mod_id: Option<String>) -> Res {
         }
     }
     println!("{} instructions in {secs:.2}s ({:.1} M/s)", m.clock, m.clock as f64 / secs / 1e6);
+    // LMA_HLE_D3D=check (#171 M2): the device shadow against the command processor per draw
+    if let Some(c) = &m.gpu.hle_check {
+        println!("{}", c.report());
+    }
     if let Some((_, _, lines)) = runtime::raster::PIXEL_TRACE.lock().unwrap().take() {
         std::fs::write("pixel_trace.txt", lines.join("
 "))?;
@@ -1099,7 +1103,11 @@ fn run(path: &str, limit: u64, mod_id: Option<String>) -> Res {
         std::fs::write("misses.txt", lines.join("
 ")).ok();
     }
-    println!("host time: code {:.2?}, kernel HLE {:.2?}, gpu {:.2?}; {} dispatches outside recompiled code", m.timing[0], m.timing[1], m.timing[2], m.interp_steps);
+    if runtime::machine::host_timing() {
+        println!("host time: code {:.2?}, kernel HLE {:.2?}, gpu {:.2?}; {} dispatches outside recompiled code", m.timing[0], m.timing[1], m.timing[2], m.interp_steps);
+    } else {
+        println!("host time: off (LMA_HOST_TIME=1 splits it); {} dispatches outside recompiled code", m.interp_steps);
+    }
     let rs = m.gpu.renderer.stats();
     let rt = rs.timing;
     println!("renderer: vertex {:.2?}, pixels {:.2?} (texture decode {:.2?}), resolve {:.2?}, present {:.2?}; {} pixels drawn", rt[0], rt[1], rt[4], rt[2], rt[3], rs.pixels_drawn);
@@ -1113,14 +1121,18 @@ fn run(path: &str, limit: u64, mod_id: Option<String>) -> Res {
     println!("gpu: {:?} rptr {:#x} blocked {} pending interrupts {:?}{}", m.gpu.stats, m.gpu.rptr, m.gpu.blocked, m.gpu.pending_interrupts.iter().take(8).collect::<Vec<_>>(), if m.gpu.pass_dropped > 0 { format!(" single-pass dropped {}", m.gpu.pass_dropped) } else { String::new() });
     if let Some((n, avg, low, worst)) = runtime::gpu::frame_stats(&m.gpu.swap_times) {
         println!("frames: {n} frame times, {avg:.1} fps average, {low:.1} fps 1% low, worst {worst:.1} ms");
-        // LMA_FRAME_GAPS=1: the three longest swap intervals, with their frame index and offset from the first swap
-        if std::env::var_os("LMA_FRAME_GAPS").is_some() {
-            let st = &m.gpu.swap_times;
-            let mut gaps: Vec<(f64, usize)> = st.windows(2).enumerate().map(|(i, w)| ((w[1] - w[0]).as_secs_f64(), i)).collect();
-            gaps.sort_by(|a, b| b.0.total_cmp(&a.0));
-            for (g, i) in gaps.iter().take(3) {
-                println!("  gap {:.1} ms after swap {i} (+{:.2} s from the first swap)", g * 1000.0, (st[*i] - st[0]).as_secs_f64());
+        // LMA_FRAME_GAPS=N: the N longest swap intervals (1 or not a number: 3), with their frame index
+        // and offset from the first swap, and how many frames fall in each frame-time bucket
+        if let Some(v) = std::env::var_os("LMA_FRAME_GAPS") {
+            let n = v.to_str().and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 1).unwrap_or(3);
+            for (g, i, at) in runtime::gpu::longest_gaps(&m.gpu.swap_times, n) {
+                println!("  gap {g:.1} ms after swap {i} (+{at:.2} s from the first swap)");
             }
+            let h = runtime::gpu::frame_histogram(&m.gpu.swap_times);
+            let e = runtime::gpu::FRAME_BUCKETS_MS;
+            let mut parts: Vec<String> = (0..e.len()).map(|k| format!("<{} ms {}", e[k], h[k])).collect();
+            parts.push(format!(">={} ms {}", e[e.len() - 1], h[e.len()]));
+            println!("  frame times: {}", parts.join(", "));
         }
     }
     // LMA_PEEK="addr:len,addr:len" dumps guest memory after the run (hex addresses)
@@ -1134,6 +1146,14 @@ fn run(path: &str, limit: u64, mod_id: Option<String>) -> Res {
                 let hex: Vec<String> = b.chunks(4).map(|c| c.iter().map(|x| format!("{x:02x}")).collect()).collect();
                 println!("  {:#010x}: {}", a + row, hex.join(" "));
             }
+        }
+    }
+    runtime::hle_commit::loop_count_report();
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        let s = &runtime::hle_material::STATS;
+        if s[0].load(Relaxed) > 0 {
+            eprintln!("material applies native: {} (states set natively {}, setters as guest code {}, resumed in the game {})", s[0].load(Relaxed), s[1].load(Relaxed), s[2].load(Relaxed), s[3].load(Relaxed));
         }
     }
     if let Some(counts) = guest::rec::CALL_TARGETS.lock().unwrap().take() {

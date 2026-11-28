@@ -180,6 +180,12 @@ impl Vfs {
         self.handles.remove(&h).is_some()
     }
 
+    /// A movie (`.xmv`: the intro, the front end's attract loop) is open, i.e. playing: its player
+    /// streams the file while it plays (#772: its sound comes from the game's own mixer).
+    pub fn movie_open(&self) -> bool {
+        self.handles.values().any(|f| f.guest_path.as_bytes().len() >= 4 && f.guest_path.as_bytes()[f.guest_path.len() - 4..].eq_ignore_ascii_case(b".xmv"))
+    }
+
     pub fn read(&mut self, h: u32, buf: &mut [u8], offset: Option<u64>) -> Result<usize, u32> {
         let f = self.handles.get_mut(&h).ok_or(STATUS_INVALID_HANDLE)?;
         let pos = offset.unwrap_or(f.pos);
@@ -304,6 +310,24 @@ mod tests {
         let mut buf = [0; 3];
         assert_eq!(moved.read(h, &mut buf, None), Ok(3));
         assert_eq!(&buf, b"456");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_movie_is_open_while_its_file_is() {
+        let root = std::env::temp_dir().join(format!("lma-vfs-movie-{}", std::process::id()));
+        let game = root.join("LMA_full");
+        std::fs::create_dir_all(game.join("Common/Frontend/Misc")).unwrap();
+        std::fs::write(game.join("Common/Frontend/Misc/Intro.xmv"), b"xmv").unwrap();
+        std::fs::write(game.join("Common/Frontend/Misc/Intro.txt"), b"txt").unwrap();
+        let mut vfs = Vfs::new(&game, root.join("user"));
+        let other = vfs.open("d:\\Common\\Frontend\\Misc\\Intro.txt", false, false).unwrap();
+        assert!(!vfs.movie_open());
+        let movie = vfs.open("d:\\COMMON\\FRONTEND\\MISC\\INTRO.XMV", false, false).unwrap();
+        assert!(vfs.movie_open());
+        vfs.close(movie);
+        assert!(!vfs.movie_open());
+        vfs.close(other);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

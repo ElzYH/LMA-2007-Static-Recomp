@@ -240,4 +240,17 @@ mod tests {
     fn loads_only_a_menu_bank() {
         assert!(load(b"not an archive").is_none());
     }
+
+    /// The disc's Menu.mng loads and has the three cues the launcher plays. Needs the game:
+    /// `LMA_GAME_DIR=<game folder> cargo test -p lma-app -- --ignored` (skipped, not passed, without it).
+    #[test]
+    #[ignore = "needs LMA_GAME_DIR (the player's own game files)"]
+    fn the_games_menu_bank_has_the_launchers_cues() {
+        let dir = std::env::var_os("LMA_GAME_DIR").expect("LMA_GAME_DIR: the game folder");
+        let mng = std::fs::read(menu_mng(Path::new(&dir))).expect("Menu.mng in the game folder");
+        let (e, sb) = load(&mng).expect("Menu.mng loads");
+        for cue in ["bp_menu_UDLR", "bp_tog_LR", "bp_menu_select"] {
+            assert!(e.cue_index(sb, cue).is_some(), "{cue}");
+        }
+    }
 }

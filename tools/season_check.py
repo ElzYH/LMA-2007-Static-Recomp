@@ -28,13 +28,22 @@ def fold(s):
 
 
 def match(a, b):
+    # an empty name (a club with no letters or digits) is in every other name: never a match
+    if not a or not b:
+        return False
     return a == b or a in b or b in a or ALIAS.get(a) == b or ALIAS.get(b) == a
 
 
-def main():
-    mod_dir, base_dir, squads = sys.argv[1:4]
-    base = {int(r['id']): r['name_E'] for r in csv.DictReader(open(os.path.join(base_dir, 'clubs.csv'), encoding='utf-8-sig'))}
-    mod = {int(r['id']): r for r in csv.DictReader(open(os.path.join(mod_dir, 'database', 'clubs.csv'), encoding='utf-8-sig'))}
+def read_csv(path, encoding='utf-8-sig'):
+    with open(path, encoding=encoding, newline='') as f:
+        return list(csv.DictReader(f))
+
+
+def report(mod_dir, base_dir, squads):
+    """The check's lines: one per league tier, then one per cup."""
+    out = []
+    base = {int(r['id']): r['name_E'] for r in read_csv(os.path.join(base_dir, 'clubs.csv'))}
+    mod = {int(r['id']): r for r in read_csv(os.path.join(mod_dir, 'database', 'clubs.csv'))}
 
     def name(i):
         if i == '':
@@ -45,7 +54,7 @@ def main():
         return m.get('name_E') or base.get(src, f'#{i}')
 
     live = collections.defaultdict(set)
-    for r in csv.DictReader(open(squads, encoding='utf-8')):
+    for r in read_csv(squads, encoding='utf-8'):
         live[r['comp']].add(r['club'])
     start = 0
     for nation, tiers, comps in SIZES:
@@ -55,19 +64,26 @@ def main():
             m = {fold(name(i)): name(i) for i in ids}
             l = {fold(c): c for c in live.get(comp, ())}
             if not l:
-                print(f'--   {nation} {comp} ids {ids.start}-{ids.stop - 1}: no live data')
+                out.append(f'--   {nation} {comp} ids {ids.start}-{ids.stop - 1}: no live data')
                 continue
             only_mod = sorted(m[a] for a in m if not any(match(a, b) for b in l))
             only_live = sorted(l[b] for b in l if not any(match(a, b) for a in m))
-            print('OK  ' if not (only_mod or only_live) else 'DIFF', f'{nation} {comp} ids {ids.start}-{ids.stop - 1} ({n} slots, live {len(l)}): only mod {only_mod} | only live {only_live}')
+            out.append(('OK   ' if not (only_mod or only_live) else 'DIFF ') + f'{nation} {comp} ids {ids.start}-{ids.stop - 1} ({n} slots, live {len(l)}): only mod {only_mod} | only live {only_live}')
     cups = os.path.join(mod_dir, 'database', 'cups.csv')
     if os.path.exists(cups):
         by = collections.defaultdict(list)
-        for r in csv.DictReader(open(cups, encoding='utf-8-sig')):
+        for r in read_csv(cups):
             by[r['cup']].append(r)
         for cup, rs in by.items():
             rs.sort(key=lambda r: int(r['row']))
-            print(f'{cup:15}', ' | '.join(f"r{r['row']} {name(r['winner_id'])} {r['winner_goals']}-{r['runner_up_goals']} {name(r['runner_up_id'])}" for r in rs[:3]))
+            out.append(f'{cup:15} ' + ' | '.join(f"r{r['row']} {name(r['winner_id'])} {r['winner_goals']}-{r['runner_up_goals']} {name(r['runner_up_id'])}" for r in rs[:3]))
+    return out
+
+
+def main():
+    if len(sys.argv) < 4:
+        sys.exit(__doc__)
+    print('\n'.join(report(*sys.argv[1:4])))
 
 
 if __name__ == '__main__':
