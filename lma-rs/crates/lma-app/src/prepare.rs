@@ -693,7 +693,8 @@ mod tests {
         cargo_env(&mut c, Path::new("/t"), Path::new("/t/cargo/bin/cargo"), None);
         assert!(c.get_envs().any(|(k, v)| k == "RUSTFLAGS" && v.is_none()));
         assert!(c.get_envs().any(|(k, v)| k == "RUSTUP_TOOLCHAIN" && v.is_none()));
-        assert!(c.get_envs().any(|(k, v)| k == "RUSTUP_HOME" && v == Some("/t/rustup".as_ref())));
+        // joined as cargo_env joins it: "/t\rustup" on Windows
+        assert!(c.get_envs().any(|(k, v)| k == "RUSTUP_HOME" && v == Some(Path::new("/t").join("rustup").as_os_str())));
     }
 
     #[test]

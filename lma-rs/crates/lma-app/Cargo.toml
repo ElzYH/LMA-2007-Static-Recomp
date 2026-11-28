@@ -17,6 +17,9 @@ toml = "1"
 xex = { version = "0.1.0", path = "../xex" }
 # the first run reads the player's disc (#766 b)
 lma-data = { version = "0.1.0", path = "../lma-data" }
+# a disc inside a .zip or .7z (pure Rust; a .rar goes to the computer's own tar, 7-Zip or UnRAR)
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64"] }
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["util"] }
 
 [features]
 # Tracy profiler zones and frame marks (zero cost when off)
@@ -29,3 +32,7 @@ xma-ffmpeg = ["runtime/xma-ffmpeg"]
 objc2 = "0.5.2"
 objc2-foundation = { version = "0.2.2", features = ["NSData"] }
 objc2-app-kit = { version = "0.2.2", features = ["NSApplication", "NSImage", "NSResponder"] }
+
+[dev-dependencies]
+# the tests pack a disc as a .7z
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress", "util"] }
