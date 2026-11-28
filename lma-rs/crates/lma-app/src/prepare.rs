@@ -169,16 +169,58 @@ fn download(url: &str, to: &Path) -> Result<(), String> {
     }
 }
 
-/// The toolchain's environment: a private one lives in `tools/` (CARGO_HOME, RUSTUP_HOME).
-fn cargo_env(cmd: &mut Command, tools: &Path, cargo: &Path) {
+/// The toolchain's environment: a private one lives in `tools/` (CARGO_HOME, RUSTUP_HOME);
+/// `toolchain` pins rustup's choice when the computer's rustup has no default (#1).
+fn cargo_env(cmd: &mut Command, tools: &Path, cargo: &Path, toolchain: Option<&str>) {
     if cargo.starts_with(tools) {
         cmd.env("CARGO_HOME", tools.join("cargo")).env("RUSTUP_HOME", tools.join("rustup"));
+    }
+    if let Some(t) = toolchain {
+        cmd.env("RUSTUP_TOOLCHAIN", t);
     }
     if let Some(bin) = cargo.parent() {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let joined = std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path))).unwrap_or(path);
         cmd.env("PATH", joined);
     }
+}
+
+/// Whether rustup's error says it has no toolchain to run (installed without a default one).
+fn no_default_toolchain(stderr: &[u8]) -> bool {
+    let s = String::from_utf8_lossy(stderr);
+    s.contains("no default is configured") || s.contains("no default toolchain") || s.contains("rustup default stable")
+}
+
+/// Makes sure `cargo` runs. A rustup with no default toolchain (installed with "none", or the
+/// default removed) can't run cargo at all: then this installs the stable toolchain with that
+/// rustup and returns it, to be pinned for this app's builds only (the player's default stays).
+fn usable_toolchain(tools: &Path, cargo: &Path) -> Result<Option<&'static str>, String> {
+    let try_cargo = |t: Option<&str>| {
+        let mut c = Command::new(cargo);
+        c.arg("--version");
+        cargo_env(&mut c, tools, cargo, t);
+        c.stdout(Stdio::null()).stderr(Stdio::piped()).output()
+    };
+    let out = try_cargo(None).map_err(|e| format!("cargo couldn't start: {e}"))?;
+    if out.status.success() {
+        return Ok(None);
+    }
+    if !no_default_toolchain(&out.stderr) {
+        return Err(format!("Rust is installed but cargo doesn't run:\n{}", tail(&out.stderr)));
+    }
+    let rustup = cargo.with_file_name(format!("rustup{EXE}"));
+    let mut c = Command::new(if rustup.is_file() { rustup.as_os_str() } else { "rustup".as_ref() });
+    c.args(["toolchain", "install", TOOLCHAIN, "--profile", "minimal"]);
+    cargo_env(&mut c, tools, cargo, None);
+    let inst = c.stdout(Stdio::null()).stderr(Stdio::piped()).output().map_err(|e| format!("rustup couldn't start: {e}"))?;
+    if !inst.status.success() {
+        return Err(format!("installing the Rust toolchain failed:\n{}", tail(&inst.stderr)));
+    }
+    let out = try_cargo(Some(TOOLCHAIN)).map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!("the Rust toolchain was installed but cargo still doesn't run:\n{}", tail(&out.stderr)));
+    }
+    Ok(Some(TOOLCHAIN))
 }
 
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -258,6 +300,9 @@ fn prepare(xex: &Path, set: &dyn Fn(State)) -> Result<PathBuf, String> {
             find_cargo(&tools).ok_or("the Rust compiler was installed but cargo isn't there")?
         }
     };
+    // a rustup without a default toolchain (#1): install one for this app
+    work(0, None, "Checking the Rust compiler");
+    let toolchain = usable_toolchain(&tools, &cargo)?;
     // 2. the source, copied where the build may write
     work(1, None, "");
     let src = source_dir().ok_or("the game's source isn't next to the app (a 'source' folder)")?;
@@ -269,7 +314,7 @@ fn prepare(xex: &Path, set: &dyn Fn(State)) -> Result<PathBuf, String> {
     let cargo_cmd = |args: &[&str]| {
         let mut c = Command::new(&cargo);
         c.args(args).current_dir(&rs);
-        cargo_env(&mut c, &tools, &cargo);
+        cargo_env(&mut c, &tools, &cargo, toolchain);
         c
     };
     // 3. the recompiler, then the game's code from the player's default.xex
@@ -427,6 +472,21 @@ mod tests {
             assert!(!dst.join(p).exists(), "{p} copied");
         }
         std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn a_rustup_without_a_default_is_recognised() {
+        // the message from issue #1 (rustup 1.28, Windows)
+        let e = b"error: rustup could not choose a version of cargo to run, because one wasn't specified explicitly, and no default is configured.\nhelp: run 'rustup default stable' to download the latest stable release of Rust and set it as your default toolchain.";
+        assert!(no_default_toolchain(e));
+        assert!(!no_default_toolchain(b"error: linker `cc` not found"));
+    }
+
+    #[test]
+    fn a_pinned_toolchain_reaches_cargo() {
+        let mut c = Command::new("cargo");
+        cargo_env(&mut c, Path::new("/nowhere"), Path::new("/usr/bin/cargo"), Some(TOOLCHAIN));
+        assert!(c.get_envs().any(|(k, v)| k == "RUSTUP_TOOLCHAIN" && v == Some(TOOLCHAIN.as_ref())));
     }
 
     #[test]
