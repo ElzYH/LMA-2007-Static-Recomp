@@ -3006,7 +3006,9 @@ impl WgpuBackend {
                 }
             };
             let fetch = &regs[FETCH_BASE..FETCH_BASE + 192];
-            let hash = fast_hash(fetch.iter().map(|&w| w as u64));
+            // four lanes, not one chain of 192 dependent multiplies: that chain was 13% of the render
+            // thread's busy time in the night match (#171); `intern` compares the words on a hit
+            let hash = fast_hash_u32(fetch);
             fetch_idx = Batch::intern(&mut b.fetch, &mut b.fetch_by_hash, hash, fetch);
         }
         drop(_vw);
@@ -3946,9 +3948,13 @@ impl RenderBackend for WgpuBackend {
         let mode = regs[RB_MODECONTROL] & 7;
         let depth_only = mode == 5 || ps.is_empty();
         if matches!(mode, 4 | 5) && self.gpu_vs && !vs.is_empty() {
-            let t0 = std::time::Instant::now();
+            // timed only under LMA_HOST_TIME / LMA_FRAME_PROFILE: two clock reads a draw were ~6% of
+            // the render thread's busy time in the night match (#171)
+            let t0 = crate::machine::host_timing().then(std::time::Instant::now);
             let done = self.draw_gpu_vs(regs, mem, prim, &indices, (index_base, init), vs, ps, depth_only);
-            self.stats.timing[1] += t0.elapsed();
+            if let Some(t0) = t0 {
+                self.stats.timing[1] += t0.elapsed();
+            }
             if done {
                 self.index_scratch = indices;
                 return;

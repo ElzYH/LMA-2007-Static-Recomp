@@ -21,7 +21,28 @@ pub enum State {
     Failed(String),
 }
 
-pub const STAGES: [&str; 4] = ["Setting up the compiler (once)", "Copying the source", "Recompiling the game's code from your disc", "Building the game for this computer"];
+pub const STAGES: [&str; 4] = ["Getting the compiler", "Copying files", "Reading your game", "Building the game"];
+
+/// Where each stage starts on the setup's one bar, in percent (from a first run's timings: the
+/// game's build is most of it).
+const STAGE_START: [u32; 5] = [0, 10, 13, 30, 100];
+
+/// The game's code is recompiled into this many parts (gb00..gb31), the build's slow packages.
+const GAME_PARTS: u32 = 32;
+const PART_WEIGHT: u32 = 8;
+
+/// How much a built package counts toward the build's bar: a part of the game's code (gb00..)
+/// PART_WEIGHT, and so is lma-app itself (the last one, with the long link); any other package 1.
+fn part_weight(name: &str) -> u32 {
+    let is_part = name.len() == 4 && name.starts_with("gb") && name[2..].bytes().all(|b| b.is_ascii_digit());
+    if is_part || name == "lma-app" || name == "lma_app" { PART_WEIGHT } else { 1 }
+}
+
+/// The whole setup's percentage: the stage's start, plus its own progress across its share.
+fn overall(stage: usize, pct: Option<u32>) -> u64 {
+    let (a, b) = (STAGE_START[stage], STAGE_START[stage + 1]);
+    u64::from(a + (b - a) * pct.unwrap_or(0).min(100) / 100)
+}
 
 #[derive(bevy::prelude::Resource, Clone)]
 pub struct Prepare(pub Arc<Mutex<State>>);
@@ -394,7 +415,13 @@ pub fn run(xex: &Path, state: &Mutex<State>) {
 }
 
 fn prepare(xex: &Path, set: &dyn Fn(State)) -> Result<PathBuf, String> {
-    let work = |stage, pct, detail: &str| set(State::Working { stage, pct, detail: detail.to_string() });
+    let work = |stage, pct: Option<u32>, detail: &str| {
+        // the step's detail is for setup.log (each one once: the build's progress repeats it)
+        if !detail.is_empty() && pct.is_none() {
+            log(detail);
+        }
+        set(State::Working { stage, pct, detail: detail.to_string() })
+    };
     let data = data_dir().ok_or("no folder for the app's data on this computer")?;
     log_open(&data);
     let (tools, build) = (data.join("tools"), data.join("build"));
@@ -492,14 +519,16 @@ fn prepare(xex: &Path, set: &dyn Fn(State)) -> Result<PathBuf, String> {
         v
     }));
     let mut done = 0u32;
+    // the 32 parts (the game's own code) come last and each takes many times a library's time:
+    // counted PART_WEIGHT times, or the bar sat at 80-99% for the last minutes
+    let whole = total + (GAME_PARTS + 1) * (PART_WEIGHT - 1);
     for line in std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
         // one artifact per package (a build script is a second one: not counted)
         if line.contains("\"reason\":\"compiler-artifact\"") && !line.contains("\"kind\":[\"custom-build\"]") {
-            done += 1;
             let name = line.split("\"name\":\"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("");
-            // the 32 parts (the game's own code) are the slow ones
+            done += part_weight(name);
             let detail = if name.starts_with("gb") { format!("the game's code: part {name}") } else { name.to_string() };
-            work(3, Some((done * 100 / total).min(99)), &detail);
+            work(3, Some((done * 100 / whole).min(99)), &detail);
         }
     }
     let st = child.wait().map_err(|e| e.to_string())?;
@@ -524,23 +553,20 @@ fn tail(bytes: &[u8]) -> String {
 pub fn note(state: &State) -> String {
     match state {
         State::Idle => String::new(),
-        State::Working { stage, pct, detail } => {
-            let mut s = String::from("Getting LMA Manager 2007 ready for this computer.\nThis happens once and can take 10-30 minutes; you can leave it running.\n\n");
-            for (i, name) in STAGES.iter().enumerate() {
-                let mark = if i < *stage { "done " } else if i == *stage { ">>   " } else { "     " };
-                s += &format!("{mark}{name}\n");
-            }
-            if let Some(p) = pct {
-                let filled = (*p as usize * 30) / 100;
-                s += &format!("\n[{}{}] {p}%\n", "#".repeat(filled), "-".repeat(30 - filled));
-            }
-            if !detail.is_empty() {
-                s += &format!("\n{detail}\n");
-            }
-            s
+        // one bar for the whole setup; the detail goes to setup.log, not the screen
+        State::Working { stage, pct, .. } => {
+            let stage = (*stage).min(STAGES.len() - 1);
+            format!(
+                "Setting up the game\n\n{}   {}\nStep {} of {}: {}\n\nAbout 20 minutes, first time only.\nYou can leave it running.",
+                crate::install::bar(overall(stage, *pct)),
+                crate::install::clock(),
+                stage + 1,
+                STAGES.len(),
+                STAGES[stage]
+            )
         }
-        State::Done(_) => "Ready. Starting the game...".into(),
-        State::Failed(e) => format!("Getting the game ready didn't work:\n\n{e}\n\nPress Enter (A on a pad) to try again."),
+        State::Done(_) => "Ready! Starting the game...".into(),
+        State::Failed(e) => format!("Setup didn't work:\n\n{e}\n\nPress Enter (A on a pad) to try again."),
     }
 }
 
@@ -596,12 +622,17 @@ mod tests {
     }
 
     #[test]
-    fn the_note_lists_the_stages_with_a_bar() {
+    fn the_note_is_one_bar_for_the_whole_setup() {
+        // halfway through the build: 30% + half of the last 70%
         let n = note(&State::Working { stage: 3, pct: Some(50), detail: "the game's code: part gb07".into() });
-        assert!(n.contains("done Setting up the compiler"), "{n}");
-        assert!(n.contains(">>   Building the game"), "{n}");
-        assert!(n.contains(&format!("[{}{}] 50%", "#".repeat(15), "-".repeat(15))), "{n}");
-        assert!(n.ends_with("part gb07\n"), "{n}");
+        assert!(n.contains(&format!("[{}{}]  65%", "#".repeat(19), "-".repeat(11))), "{n}");
+        assert!(n.contains("Step 4 of 4: Building the game"), "{n}");
+        assert!(!n.contains("gb07"), "the detail is for the log: {n}");
+        // a step with no measure of its own still shows the bar, at where that step starts
+        let n = note(&State::Working { stage: 0, pct: None, detail: "Installing the Rust compiler".into() });
+        assert!(n.contains("]  0%") && n.contains("Step 1 of 4: Getting the compiler"), "{n}");
+        assert_eq!((overall(1, None), overall(2, None), overall(3, Some(100))), (10, 13, 100));
+        assert_eq!((part_weight("gb07"), part_weight("gb31"), part_weight("bevy_ecs"), part_weight("gbx1")), (PART_WEIGHT, PART_WEIGHT, 1, 1));
     }
 
     #[test]

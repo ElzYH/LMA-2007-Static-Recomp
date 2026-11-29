@@ -917,7 +917,19 @@ fn run(path: &str, limit: u64, mod_id: Option<String>) -> Res {
             }
         }
         if matches!(exit, runtime::machine::Exit::Limit) {
-            exit = run_until(&mut m, end);
+            // LMA_STOP_FRAMES=N (#171): stop once N frames are drawn since the start (or at the
+            // limit), so a real-time A/B compares equal frame counts whatever each build's guest
+            // instructions per frame (native code retires fewer)
+            match std::env::var("LMA_STOP_FRAMES").ok().and_then(|v| v.parse::<u64>().ok()) {
+                Some(n) => {
+                    let first = m.gpu.stats.frames;
+                    while matches!(exit, runtime::machine::Exit::Limit) && m.clock < end && m.gpu.stats.frames - first < n {
+                        let to = (m.clock + 50_000_000).min(end);
+                        exit = run_until(&mut m, to);
+                    }
+                }
+                None => exit = run_until(&mut m, end),
+            }
         }
         if std::env::var_os("LMA_FINGERPRINT").is_some() {
             println!("fingerprint {:016x} at {}", ram_fingerprint(&mut m), m.clock);

@@ -81,18 +81,30 @@ fn build_audio_cache(game: &Path, out: &Path, state: &Mutex<State>) {
     }
 }
 
+/// A progress bar for the setup screens: `[#####-----]  50%`.
+pub(crate) fn bar(pct: u64) -> String {
+    let pct = pct.min(100) as usize;
+    let filled = pct * 30 / 100;
+    format!("[{}{}]  {pct}%", "#".repeat(filled), "-".repeat(30 - filled))
+}
+
+/// Minutes and seconds since the first run began (the install or the build), ticking every second
+/// so the screen never looks stuck while a step has no measure of its own.
+pub(crate) fn clock() -> String {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let s = START.get_or_init(std::time::Instant::now).elapsed().as_secs();
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
 /// The launcher's text for the install: what to do, or how far it has got.
 pub fn note(state: &State) -> String {
-    const ASK: &str = "Drop your LMA Manager 2007 disc onto this window,\nor press Enter (A on a pad) to browse for it:\n  a disc image (.iso), a Games-on-Demand folder,\n  a folder that holds default.xex,\n  or a .zip, .7z or .rar of any of them.\nNothing is uploaded: the files stay on this computer.";
+    const ASK: &str = "Drop your LMA Manager 2007 (Xbox 360) game here,\nor press Enter (A on a pad) to find it.\n\nWorks with .iso, .zip, .7z, .rar,\na Games-on-Demand folder or a game folder.";
+    let pct = |done: u64, total: u64| if total > 0 { done * 100 / total } else { 0 };
     match state {
-        State::Idle => format!("Welcome. The game isn't set up yet.\n\n{ASK}"),
-        State::Working { from, done, total } => {
-            // no total yet (a .rar unpacked by another tool, the first moments): no bar
-            let progress = if *total > 0 { format!("{}%  ({} of {} MB)", done * 100 / total, done / 1_000_000, total / 1_000_000) } else { "working...".to_string() };
-            format!("Installing from {from}\n{progress}\n\nThis reads the whole disc once; it can take a few minutes.")
-        }
-        State::Caching { done, total } => format!("Preparing the game's sound ({done} of {total} files)\n\nThis happens once, after the install."),
-        State::Done(dir) => format!("Installed: {}", dir.display()),
+        State::Idle => format!("Welcome!\n\n{ASK}"),
+        State::Working { from, done, total } => format!("Copying {from}\n\n{}   {}\n\nFirst time only.", bar(pct(*done, *total)), clock()),
+        State::Caching { done, total } => format!("Getting the sound ready\n\n{}   {}\n\nFirst time only.", bar(pct(*done as u64, *total as u64)), clock()),
+        State::Done(_) => "Copied.".into(),
         State::Failed(e) => format!("That didn't work: {e}\n\n{ASK}"),
     }
 }
@@ -110,7 +122,7 @@ pub fn run(source: &Path, dest: &Path, cache: Option<&Path>, state: &Mutex<State
     // the archive is unpacked beside the game folder, and that copy removed once installed
     let work = dest.with_file_name("unpacked");
     let _ = std::fs::remove_dir_all(&work);
-    let label = format!("{from} (unpacking)");
+    let label = from.clone();
     set(State::Working { from: label.clone(), done: 0, total: 0 });
     let found = unpack(kind, source, &work, &|done, total| set(State::Working { from: label.clone(), done, total }))
         .and_then(|()| find_disc(&work).ok_or_else(|| format!("{from} has no LMA Manager 2007 disc in it (an .iso, a Games-on-Demand package or a folder with default.xex)")));
@@ -449,20 +461,24 @@ pub fn on_drop(mut drops: MessageReader<bevy::window::FileDragAndDrop>, launcher
     }
 }
 
+/// The Windows picker's filter: disc images and Games-on-Demand header files, which have no
+/// extension (`*.` matches those), then everything.
+const WINDOWS_FILTER: &str = "Disc image, archive or Games-on-Demand file (*.iso;*.zip;*.7z;*.rar; no extension)|*.iso;*.zip;*.7z;*.rar;*.|Disc image or archive (*.iso;*.zip;*.7z;*.rar)|*.iso;*.zip;*.7z;*.rar|All files (*.*)|*.*";
+
 /// The system's own file picker, in its own process (no window toolkit in the app): Ok(None) if the
 /// player cancelled, Err if this computer has none (Linux without zenity or kdialog).
 pub fn pick_file() -> Result<Option<PathBuf>, String> {
-    const PROMPT: &str = "Choose your LMA Manager 2007 disc image (.iso, or a .zip, .7z or .rar of it)";
+    const PROMPT: &str = "Choose your LMA Manager 2007 disc image (.iso, or a .zip, .7z or .rar of it) or Games-on-Demand file";
     let out = if cfg!(target_os = "macos") {
         std::process::Command::new("osascript").args(["-e", &format!("POSIX path of (choose file with prompt \"{PROMPT}\")")]).output()
     } else if cfg!(windows) {
-        let ps = format!("Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = '{PROMPT}'; $d.Filter = 'Disc image or archive (*.iso;*.zip;*.7z;*.rar)|*.iso;*.zip;*.7z;*.rar|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') {{ $d.FileName }}");
+        let ps = format!("Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = '{PROMPT}'; $d.Filter = '{WINDOWS_FILTER}'; if ($d.ShowDialog() -eq 'OK') {{ $d.FileName }}");
         std::process::Command::new("powershell").args(["-NoProfile", "-STA", "-Command", &ps]).output()
     } else {
         std::process::Command::new("zenity")
             .args(["--file-selection", &format!("--title={PROMPT}")])
             .output()
-            .or_else(|_| std::process::Command::new("kdialog").args(["--getopenfilename", ".", "*.iso *.zip *.7z *.rar", "--title", PROMPT]).output())
+            .or_else(|_| std::process::Command::new("kdialog").args(["--getopenfilename", ".", "*", "--title", PROMPT]).output())
     };
     let out = out.map_err(|_| "this computer has no file picker (zenity or kdialog): drop the disc image onto this window instead".to_string())?;
     let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -524,6 +540,8 @@ pub fn follow(install: Res<Install>, prepare: Res<crate::prepare::Prepare>, mut 
         }
         // the downloaded app has no game in it: build it for this computer first (prepare.rs)
         if crate::prepare::is_shell() {
+            // a zip has no installer: the app puts its own shortcut on the desktop, once
+            crate::shortcut::make();
             crate::prepare::start(&prepare, dir.join("default.xex"));
             return;
         }
@@ -635,7 +653,7 @@ mod tests {
         run(&dir.join("photo.jpg"), &dir.join("out"), None, &state);
         let s = state.lock().unwrap().clone();
         assert!(matches!(&s, State::Failed(e) if e.contains("not an Xbox 360 disc image")), "{s:?}");
-        assert!(note(&s).contains("Drop your LMA Manager 2007 disc"));
+        assert!(note(&s).contains("Drop your LMA Manager 2007"));
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -673,7 +691,7 @@ mod tests {
             run(&dir, &dir.join("unused"), None, &state);
             let s = state.lock().unwrap().clone();
             assert!(matches!(&s, State::Failed(e) if e.contains(why)), "{why}: {s:?}");
-            assert!(note(&s).contains("Drop your LMA Manager 2007 disc"), "asks again: {s:?}");
+            assert!(note(&s).contains("Drop your LMA Manager 2007"), "asks again: {s:?}");
             // from a disc image too
             std::fs::write(dir.join("other.iso"), image(&bytes)).unwrap();
             run(&dir.join("other.iso"), &dir.join("game"), None, &state);
@@ -843,9 +861,22 @@ mod tests {
     }
 
     #[test]
-    fn progress_reads_in_percent_and_megabytes() {
+    fn progress_is_a_bar_with_a_percentage() {
         let n = note(&State::Working { from: "LMA.iso".into(), done: 3_500_000_000, total: 7_000_000_000 });
-        assert!(n.starts_with("Installing from LMA.iso\n50%  (3500 of 7000 MB)"), "{n}");
+        assert!(n.starts_with("Copying LMA.iso\n\n"), "{n}");
+        assert!(n.contains(&format!("[{}{}]  50%", "#".repeat(15), "-".repeat(15))), "{n}");
+        // before the size is known the bar is there, empty, and the clock ticks
+        let n = note(&State::Working { from: "LMA.7z".into(), done: 0, total: 0 });
+        assert!(n.contains(&format!("[{}]  0%   0:0", "-".repeat(30))), "{n}");
         assert!(note(&State::Idle).contains("Welcome"));
+        assert_eq!(bar(250), format!("[{}]  100%", "#".repeat(30)));
+    }
+
+    #[test]
+    fn the_windows_picker_shows_god_header_files() {
+        let first = WINDOWS_FILTER.split('|').nth(1).unwrap();
+        assert!(first.split(';').any(|p| p == "*.iso") && first.split(';').any(|p| p == "*.") && first.split(';').any(|p| p == "*.zip"), "{first}");
+        assert_eq!(WINDOWS_FILTER.split('|').count() % 2, 0, "pairs of label|patterns");
+        assert!(!WINDOWS_FILTER.contains('\''), "it sits in a PowerShell single-quoted string");
     }
 }

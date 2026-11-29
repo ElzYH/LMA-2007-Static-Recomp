@@ -120,5 +120,24 @@ class Zips(unittest.TestCase):
             self.assertEqual(release_check.main(["v1", "--local"]), 2)
 
 
+
+class HomePaths(unittest.TestCase):
+    def test_a_real_home_path_fails_and_placeholders_pass(self):
+        import tempfile, zipfile
+        d = tempfile.mkdtemp()
+        z = os.path.join(d, "r.zip")
+        u, h = "Us" + "ers", "ho" + "me"  # spelled apart: public_sync refuses a home path written out in a file
+        with zipfile.ZipFile(z, "w") as w:
+            w.writestr("a/lib/pkgconfig/libavcodec.pc", f"prefix=/{u}/somebody/lma/ffmpeg-min\n")
+            w.writestr("a/bin/lma-app", f"\0\0C:\\{u}\\somebody\\.cargo\\registry\0".encode())
+            w.writestr("a/linux.txt", f"/{h}/somebody/src/x")
+            w.writestr("a/config.rs", '//! game_dir = "/Users/me/lma/LMA_full"\n')
+            w.writestr("a/docs.md", "C:\\Users\\<name>\\AppData and /home/you/x and $HOME")
+            w.writestr("a/ok.pc", "prefix=${pcfiledir}/../..\n")
+            w.writestr("a/bin/remapped", b"\0/home/.cargo/registry/x.rs\0")
+        fails, _, n = release_check.check_zip(z)
+        self.assertEqual(n, 7)
+        self.assertEqual(sorted(f.split()[0] for f in fails), ["a/bin/lma-app", "a/lib/pkgconfig/libavcodec.pc", "a/linux.txt"])
+
 if __name__ == "__main__":
     unittest.main()

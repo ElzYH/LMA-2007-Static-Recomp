@@ -368,8 +368,12 @@ fn render_loop<B: RenderBackend>(inner: Arc<Mutex<B>>, shared: Arc<Shared>, read
                 _ => pending.push_back((seq, t)),
             }
             shared.processed.store(seq, Ordering::Release);
-            count_busy(&mut busy);
             next = rx.try_recv().ok();
+            // the clock read every 32 commands and when the queue runs dry, not per command: one
+            // read a draw was ~3% of this thread's busy time (#171); the batch's end counts the rest
+            if seq % 32 == 0 && next.is_some() {
+                count_busy(&mut busy);
+            }
         }
         while let Some(&(s, t)) = pending.front() {
             if t != 0 && !b.landed(&mut mem, t) {

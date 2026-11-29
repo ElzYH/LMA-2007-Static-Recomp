@@ -30,6 +30,7 @@ mod menu_sound;
 mod power;
 mod prepare;
 mod script;
+mod shortcut;
 
 use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;

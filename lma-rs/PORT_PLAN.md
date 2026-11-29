@@ -91,6 +91,8 @@ the resolve passes themselves). lma-cli skips all by default (`0` lands them aga
 are the frame's own tile bands, composed by the GPU present). `LMA_VBLANK_HZ=120` sets the vblank rate (#863: the match loop follows it; the sim steps by the timebase),
 `LMA_FRAME_GAPS=1` prints the three longest swap intervals with their position, `LMA_PRESENT_ALL=1` makes lma-cli present every frame as
 lma-app does (the threaded backend throttles the game per frame only there).
+`LMA_STOP_FRAMES=N` stops lma-cli once N frames are drawn (or at the instruction limit), so a real-time A/B
+compares equal frames when builds retire different guest instructions per frame (native code retires fewer).
 In the live window `LMA_FRAME_DIR=<dir>` writes every presented frame at a quarter size
 (`<guest frame>.png`), to find one-frame flashes (#205): `tools/flash_detect.py <dir>` lists
 frames where the players turn darker or brighter for exactly one frame.
