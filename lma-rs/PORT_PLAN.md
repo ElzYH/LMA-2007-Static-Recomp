@@ -267,7 +267,7 @@ setters' own work (release: 7.7 -> 7.2 ms/frame; PGO, 3 rounds: night rc1 8.3, `
 6.8-7.0 after; day 6.4, 5.5-5.7 -> 5.2-5.5). What D3D guest code remains (3.6%) is mostly the render-state setters 0x8233ae48..
 0x8233c08c, two-store leaf functions the recompiler emits as one multi-entry host function, reached
 through `rec::call`: call shape, for the recompiler (#145), not more hooks.
-The effect framework natively (`LMA_HLE_COMMIT=1`, off by default until its PR lands; `=check` runs
+The effect framework natively (`LMA_HLE_COMMIT`, on by default under `LMA_HLE_D3D=2` from 4 Nov, `=0` off; `=check` runs
 each function both ways from the same state and compares their writes, `=predict` is the first
 step's prediction): the effect-state commit 0x82381f68, the technique select and its setter loop
 (`LMA_HLE_SELECT_LOOP=0` leaves the loop to the game), set-parameter and its setters, the matrix

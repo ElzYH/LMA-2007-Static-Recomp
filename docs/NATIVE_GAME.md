@@ -57,7 +57,7 @@ source files (the game's assertion strings carry its .cpp paths).
 |---|---|---|---|
 | renderer | the wgpu backend (Metal/Vulkan/DX12), the PM4 command processor, EDRAM surfaces and resolves; HLE D3D (#171) hooks the D3D entry points: observe-only on main (#729), native DrawIndexedVertices/SetTexture/filters (#731) and BeginVertices (the menus' immediate-mode draws, `LMA_HLE_BEGIN`) and the effect-state commit's float loops (#843) in drafts; single-pass rendering (`LMA_SINGLE_PASS`, the band replay collapsed to one pass, #876) in test | 6.7% hooked (6 of 89) | the game's D3D runtime (state setters, the commit, the tiled replay) and the Xenos command stream it writes; the CP/EDRAM path is the fallback until the HLE path draws every frame |
 
-**The effect framework, natively (3 Nov, `mac/hle-setparam`, `LMA_HLE_COMMIT=1`).** The match thread's
+**The effect framework, natively (3 Nov, `mac/hle-setparam`; on by default from 4 Nov, `LMA_HLE_COMMIT=0` off).** The match thread's
 effect work, function by function, each with a `=check` mode that runs the game's function and the
 native one from the same state and compares their writes:
 
@@ -70,6 +70,11 @@ native one from the same state and compares their writes:
 | `hle_shader.rs` | SetPixelShader 0x823302a0, SetVertexShader 0x823305a8 (the packet's top bit from the stack word the game leaves there) | -17% cycles, -14% instructions vs the cull build (same-load A/B, 2 rounds: 3.65 -> 3.01 M) |
 | `hle_crt.rs` | strncpy 0x82526180 | (with the shader sets). A native memcpy 0x82526210 was tried and dropped: +3% cycles, +4% instructions a frame (2 rounds, night match) |
 | `hooks.rs` (`begin_vertices_native`) | BeginVertices 0x823393d0, the menus' immediate-mode draws, under predicated tiling too (`LMA_HLE_BEGIN=0` off) | day screen: -10% cycles, -7% instructions a frame (career_adv4, 2 rounds: 1.95 -> 1.76 M); 97.7% of calls native |
+
+On by default (#1105), real time on the night match (one tile, 4 pairs): 1.69 -> 1.42 cores (-16%),
+guest code on the game thread 6.1 -> 3.55 ms a frame. After it no guest function is above 1.1% of
+that thread, and the career menus' game thread is at 15% of a core (mostly sleep): the remaining
+match costs (constant-block compares, register deltas, model copies) are 1-3% each.
 
 What's left on that thread is mostly the register model's copies (`hle_gfx::Model`, about 10% of
 host time, all memory latency: fewer instructions there didn't change cycles) and the draw

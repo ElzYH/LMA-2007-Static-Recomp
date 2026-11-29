@@ -23,6 +23,9 @@ fn profile_name(user: u32) -> String {
 const XN_SYS_UI: u32 = 0x0000_0009;
 const XN_SYS_SIGNINCHANGED: u32 = 0x0000_000A;
 const HDD_DEVICE_ID: u32 = 1;
+/// The Xbox Music Player's XMsg app id and its XMPGetPlaybackController message (#1136).
+const XMP_APP: u32 = 0xFA;
+const XMP_GET_PLAYBACK_CONTROLLER: u32 = 0x0007_001B;
 const XCONTENT_DATA_SIZE: u32 = 0x134;
 const HEAP_BASE: u32 = 0x4000_0000; // NtAllocateVirtualMemory / ExAllocatePool
 const PHYS_BASE: u32 = 0xA000_0000; // MmAllocatePhysicalMemoryEx
@@ -910,10 +913,10 @@ impl Machine {
                 self.blocks[i] = Some(block);
             }
         }
-        // the CRT's strncpy (#171); LMA_HLE_CRT=0 keeps the game's
+        // the CRT's strncpy (#171), under LMA_HLE_D3D=2 like the rest (=0 stays the game's logic baseline); LMA_HLE_CRT=0 keeps the game's
         {
             let i = (crate::hle_crt::STRNCPY - BLOCK_BASE) as usize >> 2;
-            if let (true, Some(Some(f))) = (std::env::var("LMA_HLE_CRT").as_deref() != Ok("0") && crate::hle_commit::mode().is_some() && !self.hooks.contains_key(&crate::hle_crt::STRNCPY), self.blocks.get(i).copied()) {
+            if let (true, Some(Some(f))) = (std::env::var("LMA_HLE_CRT").as_deref() != Ok("0") && crate::hle_commit::mode().is_some() && crate::hooks::native_draws_on() && !self.hooks.contains_key(&crate::hle_crt::STRNCPY), self.blocks.get(i).copied()) {
                 let _ = crate::hle_crt::GAME.set(f);
                 self.blocks[i] = Some(crate::hle_crt::strncpy_block);
             }
@@ -2563,6 +2566,22 @@ impl Machine {
                 let r = self.mem.read32(ov);
                 self.ret(r);
             }
+            // ---- the Xbox Music Player (XMP, app 0xFA): the title keeps control of playback ----
+            "XMsgInProcessCall" => {
+                // (app, message, buffer, buffer_length)
+                let (app, msg, buf) = (a(0), a(1), a(2));
+                if app == XMP_APP && msg == XMP_GET_PLAYBACK_CONTROLLER && buf != 0 {
+                    // {client, u32* controller, u32* locked}: 0 and 0 = the title controls playback
+                    // and it isn't locked; left unwritten, the game read its own stack garbage (#1136)
+                    for p in [self.mem.read32(buf + 4), self.mem.read32(buf + 8)] {
+                        if p != 0 {
+                            self.mem.write32(p, 0);
+                        }
+                    }
+                }
+                note = Some(format!("app {app:#x} msg {msg:#x}"));
+                self.ret(0);
+            }
             "XGetLanguage" => self.ret(1),
             "XGetGameRegion" => self.ret(0xFFFF),
             "XGetAVPack" => self.ret(6),
@@ -3192,6 +3211,27 @@ mod tests {
         b.load_state(&p).unwrap();
         std::fs::remove_file(&p).ok();
         assert_eq!(b.mem.read32(0x8200_0AF0), 40 * 24, "the mod's word, not the state's");
+    }
+
+    /// XMPGetPlaybackController writes "title in control, not locked" over whatever was in the
+    /// two outputs (#1136); other XMsg calls leave memory alone.
+    #[test]
+    fn xmp_playback_controller_is_the_title() {
+        let mut m = machine();
+        let block = m.alloc_small(12);
+        let outs = m.alloc_small(8);
+        m.mem.write32(block, 2);
+        m.mem.write32(block + 4, outs);
+        m.mem.write32(block + 8, outs + 4);
+        m.mem.write32(outs, 0xff0c_1c04);
+        m.mem.write32(outs + 4, 0x4000_1600);
+        (m.cpu.gpr[3], m.cpu.gpr[4], m.cpu.gpr[5], m.cpu.gpr[6]) = (0xFA, 0x7_001A, block as u64, 12);
+        m.hle("XMsgInProcessCall").unwrap();
+        assert_eq!((m.mem.read32(outs), m.mem.read32(outs + 4)), (0xff0c_1c04, 0x4000_1600), "another message");
+        (m.cpu.gpr[3], m.cpu.gpr[4], m.cpu.gpr[5], m.cpu.gpr[6]) = (0xFA, 0x7_001B, block as u64, 12);
+        m.hle("XMsgInProcessCall").unwrap();
+        assert_eq!(m.cpu.gpr[3], 0);
+        assert_eq!((m.mem.read32(outs), m.mem.read32(outs + 4)), (0, 0));
     }
 
     /// A profile is signed in on each connected controller port (#206): port 2 only once

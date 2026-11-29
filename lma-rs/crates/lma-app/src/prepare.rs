@@ -206,6 +206,39 @@ fn cargo_env(cmd: &mut Command, tools: &Path, cargo: &Path, toolchain: Option<&s
     }
 }
 
+/// How many crates the game build compiles at once: one per 8 GB of memory, at most one per
+/// core, at least one.
+fn build_jobs(cores: usize, memory_gb: u64) -> usize {
+    ((memory_gb / 8) as usize).clamp(1, cores.max(1))
+}
+
+/// This computer's memory in GB, or None when it can't be read.
+fn memory_gb() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx { len: u32, load: u32, total: u64, avail: u64, page_total: u64, page_avail: u64, virt_total: u64, virt_avail: u64, ext: u64 }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalMemoryStatusEx(m: *mut MemoryStatusEx) -> i32;
+        }
+        let mut m = MemoryStatusEx { len: std::mem::size_of::<MemoryStatusEx>() as u32, load: 0, total: 0, avail: 0, page_total: 0, page_avail: 0, virt_total: 0, virt_avail: 0, ext: 0 };
+        // SAFETY: a correctly sized MEMORYSTATUSEX with its length set, as the call requires
+        (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then(|| m.total >> 30)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("sysctl").args(["-n", "hw.memsize"]).output().ok()?;
+        String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().ok().map(|b| b >> 30)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let kb = info.lines().find_map(|l| l.strip_prefix("MemTotal:"))?.trim().trim_end_matches("kB").trim().parse::<u64>().ok()?;
+        Some(kb >> 20)
+    }
+}
+
 /// Whether rustup's error says it has no toolchain to run (installed without a default one).
 fn no_default_toolchain(stderr: &[u8]) -> bool {
     let s = String::from_utf8_lossy(stderr);
@@ -508,6 +541,16 @@ fn prepare(xex: &Path, set: &dyn Fn(State)) -> Result<PathBuf, String> {
     if sound {
         cmd.env("FFMPEG_DIR", &ffmpeg).env("FFMPEG_STATIC", "1");
     }
+    // the game's parts take a few GB each to compile: one per core ran a 32 GB PC out of
+    // memory (#1143); a CARGO_BUILD_JOBS the player set wins
+    if std::env::var_os("CARGO_BUILD_JOBS").is_none() {
+        if let Some(gb) = memory_gb() {
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let jobs = build_jobs(cores, gb);
+            log(&format!("{jobs} build jobs ({cores} cores, {gb} GB)"));
+            cmd.env("CARGO_BUILD_JOBS", jobs.to_string());
+        }
+    }
     let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -805,5 +848,17 @@ mod tests {
         });
         let exe = r.expect("the preparation failed");
         assert!(exe.is_file(), "{}", exe.display());
+    }
+
+    /// The game build's jobs follow the memory (one per 8 GB) and never pass the cores.
+    #[test]
+    fn build_jobs_follow_the_memory() {
+        assert_eq!(build_jobs(16, 32), 4);
+        assert_eq!(build_jobs(16, 16), 2);
+        assert_eq!(build_jobs(8, 8), 1);
+        assert_eq!(build_jobs(8, 4), 1);
+        assert_eq!(build_jobs(4, 128), 4);
+        assert_eq!(build_jobs(0, 64), 1);
+        assert!(memory_gb().is_some_and(|gb| gb > 0), "this computer's memory");
     }
 }

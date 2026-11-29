@@ -509,7 +509,10 @@ fn main() {
     let mod_id = runtime::mods::selected(&mut args);
     let software = take_flag(&mut args, "--software") || std::env::var("LMA_BACKEND").as_deref() == Ok("software");
     // the game folder: an argument (remembered for next time), else the remembered one (#4)
-    let show_launcher = launcher::wanted(!args.is_empty());
+    // the downloaded app always shows it: only the launcher starts the first-run build, and the
+    // app has no game code to start, so a game given as an argument (a file dropped on the exe,
+    // a script) would otherwise never be built
+    let show_launcher = launcher::wanted(!args.is_empty()) || prepare::is_shell();
     // the downloaded app (no game code in it): once the game is built for this computer, every
     // start goes straight to it (prepare.rs)
     if prepare::is_shell() {
@@ -545,7 +548,9 @@ fn main() {
     let prepare_state = prepare::Prepare::default();
     // the launcher picks how to start (continue, boot, a save state); scripts start at once
     let launcher = if show_launcher {
-        let installed = std::path::Path::new(&xex_path).exists();
+        // a default.xex, not a disc image or archive given as the argument (those go through the
+        // launcher's install first)
+        let installed = std::path::Path::new(&xex_path).exists() && xex_path.to_ascii_lowercase().ends_with(".xex");
         // the game is installed but this downloaded app hasn't built it yet: carry on with that
         // (the launcher shows its progress instead of the versions)
         if installed && prepare::is_shell() {

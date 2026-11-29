@@ -1630,19 +1630,30 @@ pub fn full(m: &mut guest::mem::Memory, ctx: u32) -> bool {
 pub static CHECK: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static GAME: std::sync::OnceLock<crate::rec::FuncFn> = std::sync::OnceLock::new();
 
-/// LMA_HLE_COMMIT, under LMA_HLE_D3D=2: `1` the float loops natively (`apply`); `check` runs each
+/// LMA_HLE_COMMIT, under LMA_HLE_D3D=2: `1` (the default; `0` leaves it all to the game) the effect
+/// framework natively (the commit's loops, `apply`, and every module that keys on this); `check` runs each
 /// commit twice from the same state, the game's alone and `apply` + the game's, and compares the
 /// device block and both dirty arrays; `predict` compares `float_writes` with the game's writes.
 /// `check` and `predict` are diagnostics, not for play or gates: `check` runs each commit's
 /// setters (int, bool, SetTexture) twice and restores only the device block and the dirty arrays.
 pub fn mode() -> Option<&'static str> {
     static MODE: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("LMA_HLE_COMMIT").as_deref() {
-        Ok("1") => Some("1"),
-        Ok("check") => Some("check"),
-        Ok("predict") => Some("predict"),
-        _ => None,
-    })
+    *MODE.get_or_init(|| parse_mode(std::env::var("LMA_HLE_COMMIT").ok().as_deref()))
+}
+
+/// `mode`'s answer for the switch's value (None: unset).
+fn parse_mode(v: Option<&str>) -> Option<&'static str> {
+    match v {
+        Some("0" | "off" | "false") => None,
+        Some("check") => Some("check"),
+        Some("predict") => Some("predict"),
+        Some("1") | None => Some("1"),
+        Some(v) => {
+            // a typo must not measure the same build twice in an A/B
+            eprintln!("LMA_HLE_COMMIT={v:?} isn't 0/1/check/predict: the native path stays on");
+            Some("1")
+        }
+    }
 }
 
 /// The memory `check` compares: the device block and both table sets' dirty words.
@@ -1763,6 +1774,18 @@ fn check(c: &mut guest::cpu::Cpu, m: &mut guest::mem::Memory, pc: u32, b: &mut i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_switch_is_on_unless_turned_off() {
+        for v in [None, Some("1"), Some("on"), Some("yes")] {
+            assert_eq!(super::parse_mode(v), Some("1"), "{v:?}");
+        }
+        for v in ["0", "off", "false"] {
+            assert_eq!(super::parse_mode(Some(v)), None, "{v}");
+        }
+        assert_eq!(super::parse_mode(Some("check")), Some("check"));
+        assert_eq!(super::parse_mode(Some("predict")), Some("predict"));
+    }
 
     /// One float parameter, loop 0, two vectors at register 6: the copies and the dirty bits of
     /// groups 1 (registers 4-7) only; and the same record through loop 1's word lands 256
