@@ -881,7 +881,10 @@ pub fn eval_native(op: &Op, c: &mut guest::cpu::Cpu, m: &mut guest::mem::Memory)
                 407 => m.write16(ea, s as u16),
                 149 => m.write64(ea, s),
                 918 => m.write16(ea, (s as u16).swap_bytes()),
-                662 => m.write32(ea, (s as u32).swap_bytes()),
+                662 => {
+                    guest::mmio::store_le(ea, s as u32); // XMA kicks, as the interpreter (#1128)
+                    m.write32(ea, (s as u32).swap_bytes())
+                }
                 660 => m.write64(ea, s.swap_bytes()),
                 183 | 247 | 439 | 181 => {
                     let e = n::ea_x(c.gpr[a], c.gpr[b]);

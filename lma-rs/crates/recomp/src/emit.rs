@@ -429,7 +429,10 @@ fn native(op: &Op) -> String {
                 407 => format!("m.write16({ea},{sv} as u16);"),
                 149 => format!("m.write64({ea},{sv});"),
                 918 => format!("m.write16({ea},({sv} as u16).swap_bytes());"),
-                662 => format!("m.write32({ea},({sv} as u32).swap_bytes());"),
+                // stwbrx is how the sound engine writes the XMA kick / lock / clear registers: queue
+                // it for the runtime as the interpreter and rec::stwbrx do, or no context is ever
+                // enabled and streamed music never plays (#1128)
+                662 => format!("{{let e={ea};guest::mmio::store_le(e,{sv} as u32);m.write32(e,({sv} as u32).swap_bytes());}}"),
                 660 => format!("m.write64({ea},{sv}.swap_bytes());"),
                 183 | 247 | 439 | 181 => {
                     let wr = match xo {
@@ -482,6 +485,15 @@ mod tests {
              r5=r3.wrapping_add(r4);r3=r5.wrapping_add(1u64);m.write32_b(mb,n::ea(r6,0),r3 as u32);\
              *b-=3;c.gpr[3]=r3;c.gpr[5]=r5;0x8200000c"
         );
+    }
+
+    /// `stwbrx r11,0,r3` (how the sound engine kicks XMA contexts, #1128): the store is queued for
+    /// the runtime's command registers before it goes to memory, as the interpreter does.
+    #[test]
+    fn stwbrx_queues_the_xma_command_store() {
+        let o = ops(&[(31 << 26) | (11 << 21) | (3 << 11) | (662 << 1)]);
+        let body = block(&[Seg { ops: &o, count: 1, next: Next::Tail }], "0x82000004");
+        assert!(body.contains("{let e=n::ea_x(0u64,r3);guest::mmio::store_le(e,r11 as u32);m.write32_b(mb,e,(r11 as u32).swap_bytes());}"), "{body}");
     }
 
     /// A helper in the middle (lwarx: the reservation, with r1 as its address) sees the stored r1 and the locals
